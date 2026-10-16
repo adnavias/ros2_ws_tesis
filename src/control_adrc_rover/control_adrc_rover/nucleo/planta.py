@@ -153,11 +153,13 @@ class Planta:
 
 def simular(ctrl, planta: Planta, t_total: float,
             objetivos: Optional[List[tuple]] = None,
-            idx_planta: Optional[np.ndarray] = None) -> dict:
-    """Corre controlador + planta.
+            idx_planta: Optional[np.ndarray] = None,
+            t0: float = 0.0) -> dict:
+    """Corre controlador + planta desde t0 durante t_total.
 
     Args:
-        objetivos: lista de (t, vector_usuario_rad, pct) a mandar.
+        objetivos: lista de (t, vector_usuario_rad, pct) a mandar (t
+            relativo a t0).
         idx_planta: índices (en ctrl.movibles) de lo que mueve la planta,
             en el orden de planta.nombres. Por defecto, los GPI.
     Returns:
@@ -168,10 +170,10 @@ def simular(ctrl, planta: Planta, t_total: float,
         idx_planta = ctrl.k_gpi
     objetivos = sorted(objetivos or [], key=lambda x: x[0])
     reg = {'t': [], 'q': [], 'q_d': [], 'cmd': [], 'estado': []}
-    t = 0.0
-    pendientes = list(objetivos)
+    t = float(t0)
+    pendientes = [(t0 + o[0],) + tuple(o[1:]) for o in objetivos]
     lista_planta = list(idx_planta)
-    while t < t_total:
+    while t < t0 + t_total:
         q_med = planta.medir()
         raw = np.zeros(len(ctrl.k_med))
         # orden de k_med; las medidas que la planta no simula quedan en 0

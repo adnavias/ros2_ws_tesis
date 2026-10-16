@@ -1,0 +1,19 @@
+# Órdenes de operación del control (las usa la interfaz web).
+#   accion = "detener"        frena suave la trayectoria y se queda donde para
+#   accion = "fijar_cero"     la postura actual pasa a ser el cero (Set 0)
+#   accion = "reiniciar_ise"  pone en cero la integral del error cuadrático
+#   accion = "probar"         secuencia de prueba de seguimiento; datos (JSON,
+#                             todos opcionales): {"velocidad_pct": 30,
+#                             "puntos": 5, "espera_s": 5, "amplitud_deg": 20,
+#                             "semilla": 1}
+#   accion = "analizar"       robustez de una sintonía; datos: {"sintonia":
+#                             "polos", "polos": [..]} o {"sintonia": "zeta",
+#                             "wn": .., "zeta": .., "eps": ..}; responde
+#                             datos = JSON con el rango de kappa y
+#                             recomendaciones
+string accion
+string datos
+---
+bool exito
+string mensaje
+string datos

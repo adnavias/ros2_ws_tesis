@@ -29,7 +29,15 @@ más lento que el tiempo real. El watchdog, en cambio, usa la edad de la
 Coordenadas. Internamente todo está en convención URDF (modelo, límites).
 Los objetivos del usuario son relativos a la postura de arranque si
 `lazo.referencia_objetivos = relativa_arranque` (comportamiento histórico)
-o absolutos en URDF si vale `urdf`.
+o absolutos en URDF si vale `urdf`. `fijar_cero()` ("Set 0" en la
+interfaz) toma la postura actual como el nuevo cero del usuario; los
+límites siguen guardados en URDF, así que no se mueven con el cero.
+
+Velocidad. En modo velocidad, 100 % = `velocidad_movimiento` [rad/s] para
+la articulación que más se mueve (todas llegan a la vez). Esa velocidad
+no puede pasar la menor de las velocidades máximas de las articulaciones
+activas (si sus límites están encendidos). En modo tiempo cada
+articulación respeta su propia velocidad máxima (según el sentido).
 
 Autor: Adán Medina Covarrubias
 """
@@ -134,8 +142,29 @@ class Controlador:
         self.offset = np.array([
             a.postura_encendido_urdf if a.encoder == 'incremental'
             else a.offset_absoluto for a in self.movibles])
-        self.lo = f('limite_inferior')
-        self.hi = f('limite_superior')
+        # Límites de posición: los configurados (URDF, rad) o los del URDF;
+        # self.lo / self.hi son los efectivos (con los interruptores).
+        self.lim_urdf_lo = f('limite_inferior')
+        self.lim_urdf_hi = f('limite_superior')
+        self.pos_min = np.array([a.limite_inferior if a.posicion_min is None
+                                 else a.posicion_min for a in self.movibles])
+        self.pos_max = np.array([a.limite_superior if a.posicion_max is None
+                                 else a.posicion_max for a in self.movibles])
+        self.limitar_pos = np.array([a.limitar_posicion
+                                     for a in self.movibles], dtype=bool)
+        self.limites_on = bool(cfg.limites.get('habilitados', True))
+        # Límites de velocidad (según el sentido) y aceleración
+        self.v_lim_pos = f('velocidad_max')
+        self.v_lim_neg = -f('velocidad_min')          # magnitud
+        self.a_lim = f('aceleracion_max')
+        self.a_fisica = f('a_max_100pct')              # para frenar
+        self.v_fisica = f('v_max_fisica')
+        self.j_lim = f('jerk_max_100pct')
+        self.limitar_vel = np.array([a.limitar_velocidad
+                                     for a in self.movibles], dtype=bool)
+        self.lo = self.lim_urdf_lo.copy()
+        self.hi = self.lim_urdf_hi.copy()
+        self._actualizar_limites()
         self.margen = f('margen_limite')
         self.k_pared = f('rigidez_pared')
         self.d_pared = f('amortiguamiento_pared')
@@ -144,6 +173,7 @@ class Controlador:
         # GPI (vectores sobre k_gpi)
         self.k_tau = np.array([a.k_tau for a in gpi_arts])
         self.limite = np.array([a.limite_mando for a in gpi_arts])
+        self.limite_inf = np.array([a.limite_mando_inf for a in gpi_arts])
         self.factor_limite = np.ones(len(gpi_arts))
         self.fc = np.array([a.friccion_coulomb for a in gpi_arts])
         self.fc_gain = np.array([4.0 / max(a.ancho_friccion, 1e-6)
@@ -168,9 +198,10 @@ class Controlador:
 
         # --- Trayectoria y conformador ---
         tr = cfg.trayectoria
-        self.factor_100 = float(tr['factor_100pct'])
-        self.pct_max = 100.0 / self.factor_100
+        self.pct_max = 100.0
         self.pct_min = float(tr['velocidad_pct_min'])
+        self.v_mov_pedida = float(tr.get('velocidad_movimiento', 0.0))
+        self.generar_trayectoria = bool(tr.get('generar', True))
         self.pct_defecto = float(np.clip(tr['velocidad_pct_defecto'],
                                          self.pct_min, self.pct_max))
         # modo "velocidad": el usuario da un % (duración según distancia);
@@ -178,9 +209,9 @@ class Controlador:
         self.modo_tray = str(tr.get('modo', 'velocidad'))
         self.duracion_defecto = float(tr.get('duracion_defecto', 2.0))
         self.duracion_max = float(tr.get('duracion_max', 60.0))
-        self.traj = TrayectoriaNonica(
-            self.factor_100 * f('v_max_fisica'), f('a_max_100pct'),
-            float(tr['duracion_minima']), f('jerk_max_100pct'))
+        self.traj = TrayectoriaNonica(self.v_fisica, self.a_fisica,
+                                      float(tr['duracion_minima']),
+                                      self.j_lim)
         sh = cfg.shaper
         self.shaper = ReferenciaConformada(sh['tipo'], sh['frecuencia_hz'],
                                            sh['amortiguamiento'],
@@ -190,7 +221,8 @@ class Controlador:
         seg = cfg.seguridad
         desenv = np.array([a.continua if a.desenvolver is None
                            else a.desenvolver for a in self.movibles])
-        self.sanidad = SanidadEncoder(f('salto_max'), desenv,
+        self.salto_max = f('salto_max')
+        self.sanidad = SanidadEncoder(self.salto_max, desenv,
                                       int(seg['muestras_invalidas_max']))
         self.vel = EstimadorVelocidad(self.n)
         self.error_max = math.radians(float(seg['error_max_deg']))
@@ -198,6 +230,15 @@ class Controlador:
         self.gracia_aborto = float(seg.get('gracia_aborto', 1.5))
         self._t_aborto: Optional[float] = None
         self.paro_accion = seg['paro_accion']
+        # Interruptores de las protecciones
+        self.watchdog_on = bool(seg.get('watchdog', True))
+        self.alargar_por_corriente = bool(seg.get('alargar_por_corriente',
+                                                  True))
+        self.limitar_error = bool(seg.get('limitar_error', True))
+        self.limitar_pendiente = bool(seg.get('limitar_pendiente', True))
+        self.filtrar_saltos = True
+        self.configurar_seguridad(
+            filtrar_saltos=bool(seg.get('filtrar_saltos', True)))
 
         # --- Supervisor, kappa y registro de phi_hat ---
         self.supervisor = Supervisor(cfg.supervisor)
@@ -212,6 +253,9 @@ class Controlador:
         self.q = np.array([a.posicion_bloqueo for a in self.movibles])
         self.cero = self.q.copy()
         self.cero_fijado = False
+        self.cero_activo = (cfg.lazo['referencia_objetivos']
+                            == 'relativa_arranque')
+        self.ise = np.zeros(self.n)              # ∫ e² dt [rad² s]
         self.medido = np.zeros(self.n, dtype=bool)
         self.t_med: Optional[float] = None
         self.t_prev: Optional[float] = None
@@ -248,15 +292,166 @@ class Controlador:
 
     def a_usuario(self, q_urdf: np.ndarray) -> np.ndarray:
         """URDF -> coordenadas del usuario."""
-        if self.cfg.lazo['referencia_objetivos'] == 'relativa_arranque':
+        if self.cero_activo:
             return q_urdf - self.cero
         return q_urdf
 
     def desde_usuario(self, q_usr: np.ndarray) -> np.ndarray:
         """Coordenadas del usuario -> URDF."""
-        if self.cfg.lazo['referencia_objetivos'] == 'relativa_arranque':
+        if self.cero_activo:
             return q_usr + self.cero
         return q_usr
+
+    def offset_usuario(self) -> np.ndarray:
+        """Offset del usuario: q_usuario = q_urdf - offset_usuario()."""
+        return self.cero.copy() if self.cero_activo else np.zeros(self.n)
+
+    # ------------------------------------------------------------------
+    # Límites de posición y velocidad
+    # ------------------------------------------------------------------
+    def _actualizar_limites(self) -> None:
+        """lo/hi efectivos según los interruptores (inf = sin límite)."""
+        usar = self.limitar_pos & self.limites_on
+        self.lo = np.where(usar, self.pos_min, -np.inf)
+        self.hi = np.where(usar, self.pos_max, np.inf)
+
+    def _vel_activa(self) -> np.ndarray:
+        return self.limitar_vel & self.limites_on
+
+    def tope_velocidad(self) -> float:
+        """Menor velocidad máxima de las activas con límite de velocidad.
+
+        En cualquier sentido; inf si ninguna tiene el límite encendido.
+        """
+        usar = self._vel_activa()
+        if not np.any(usar):
+            return math.inf
+        return float(np.min(np.minimum(self.v_lim_pos, self.v_lim_neg)[usar]))
+
+    def velocidad_movimiento(self) -> float:
+        """Velocidad [rad/s] que corresponde al 100 %."""
+        tope = self.tope_velocidad()
+        pedida = self.v_mov_pedida
+        if pedida <= 0.0:              # automática
+            pedida = tope if math.isfinite(tope) else float(
+                np.min(self.v_fisica))
+        return float(min(pedida, tope))
+
+    def fijar_limite_posicion(self, nombre: str, pmin: float, pmax: float,
+                              limitar: bool) -> None:
+        """Límites de posición de una articulación [rad, URDF].
+
+        ±inf = sin límite. ValueError si la postura actual queda fuera (la
+        pared virtual daría un tirón).
+        """
+        k = self.nombres.index(nombre)
+        pmin = -math.inf if pmin is None or math.isnan(pmin) else float(pmin)
+        pmax = math.inf if pmax is None or math.isnan(pmax) else float(pmax)
+        if not pmin < pmax:
+            raise ValueError('el mínimo debe ser menor que el máximo')
+        if limitar and self.limites_on and self.cero_fijado:
+            q = float(self.q[k])
+            m = float(self.margen[k]) if hasattr(self, 'margen') else 0.0
+            if q < pmin + m or q > pmax - m:
+                raise ValueError(
+                    f'la postura actual ({math.degrees(q - self.offset_usuario()[k]):.1f}°) '
+                    f'queda fuera del nuevo rango (con el margen de '
+                    f'{math.degrees(m):.1f}°); mueve primero la articulación')
+        self.pos_min[k], self.pos_max[k] = pmin, pmax
+        self.limitar_pos[k] = bool(limitar)
+        self._actualizar_limites()
+
+    def fijar_limites_globales(self, habilitados: bool) -> None:
+        """Enciende o apaga todos los límites de velocidad y posición."""
+        if habilitados and self.cero_fijado:
+            usar = self.limitar_pos
+            m = self.margen
+            fuera = usar & ((self.q < self.pos_min + m)
+                            | (self.q > self.pos_max - m))
+            if np.any(fuera):
+                nom = [self.nombres[i] for i in np.nonzero(fuera)[0]]
+                raise ValueError(f'{nom} están fuera de su rango de posición; '
+                                 f'muévelas antes de encender los límites')
+        self.limites_on = bool(habilitados)
+        self._actualizar_limites()
+
+    def fijar_limite_velocidad(self, nombre: str, vmin: float, vmax: float,
+                               amax: float, limitar: bool) -> None:
+        """Velocidad mínima (< 0), máxima (> 0) y aceleración máxima."""
+        k = self.nombres.index(nombre)
+        if not (vmax > 0.0 > vmin) or not amax > 0.0:
+            raise ValueError('debe cumplirse velocidad mín < 0 < máx y '
+                             'aceleración > 0')
+        self.v_lim_pos[k], self.v_lim_neg[k] = float(vmax), -float(vmin)
+        self.a_lim[k] = float(amax)
+        self.limitar_vel[k] = bool(limitar)
+
+    def configurar_seguridad(self, **kw) -> None:
+        """Cambia los interruptores de las protecciones.
+
+        Claves: watchdog_on, alargar_por_corriente, limitar_error,
+        limitar_pendiente, filtrar_saltos, generar_trayectoria.
+        """
+        for clave, valor in kw.items():
+            if clave == 'filtrar_saltos':
+                self.filtrar_saltos = bool(valor)
+                self.sanidad.salto_max = (self.salto_max if valor else
+                                          np.full_like(self.salto_max,
+                                                       np.inf))
+            elif clave in ('watchdog_on', 'alargar_por_corriente',
+                           'limitar_error', 'limitar_pendiente',
+                           'generar_trayectoria'):
+                setattr(self, clave, bool(valor))
+            else:
+                raise KeyError(clave)
+
+    # ------------------------------------------------------------------
+    # Cero del usuario, ISE y detener
+    # ------------------------------------------------------------------
+    def fijar_cero(self) -> Tuple[bool, str]:
+        """La postura actual pasa a ser el cero del usuario ("Set 0")."""
+        if not self.cero_fijado:
+            return False, 'Aún no hay medición del brazo'
+        if self.traj.active:
+            return False, 'Espera a que el brazo esté quieto'
+        self.cero = self.q.copy()
+        self.cero_activo = True
+        self._evento('Nuevo cero en la postura actual: '
+                     f'{np.round(np.degrees(self.q), 2).tolist()}° (URDF)')
+        return True, 'Cero fijado en la postura actual'
+
+    def reiniciar_ise(self) -> None:
+        """Pone en cero la integral del error cuadrático."""
+        self.ise[:] = 0.0
+
+    def detener(self) -> Tuple[bool, str]:
+        """Frena suave la trayectoria en curso y se queda donde para.
+
+        Desde el estado actual de la referencia (q, q', q'', q''', q'''')
+        se planea un polinomio de 9.º grado hasta q0 + v0·T/2 (con esa
+        distancia la velocidad baja monótona a cero, sin regresar) y T
+        tal que la desaceleración máxima (2.19·|v0|/T) no pase la
+        aceleración física de cada articulación.
+        """
+        if self.estado != 'habilitado':
+            return False, f'Control {self.estado}'
+        t = self.t_med if self.t_med is not None else 0.0
+        if not self.traj.active:
+            return True, 'El brazo ya estaba quieto'
+        q0, v0, a0, j0, s0 = self.traj.estado_en(t)
+        if not self.traj.active:
+            return True, 'El movimiento ya había terminado'
+        a_fren = np.where(self.a_fisica > 0.0, self.a_fisica, 1.0)
+        T = float(max(0.3, np.max(2.19 * np.abs(v0) / a_fren)))
+        qf = q0 + 0.5 * v0 * T
+        qf = np.clip(qf, self.lo + self.margen, self.hi - self.margen)
+        nueva = TrayectoriaNonica(np.full(self.n, np.inf),
+                                  np.full(self.n, np.inf), 0.0)
+        nueva.planear(t, q0, v0, a0, qf, 1.0, j0, s0, duracion_min=T)
+        self.aplicar_trayectoria(nueva)
+        self._evento(f'Detenido: frena en {T:.2f} s y se queda en '
+                     f'{np.round(np.degrees(self.a_usuario(qf)), 2).tolist()}°')
+        return True, f'Detenido (frena en {T:.2f} s)'
 
     def _modelo_cal(self, q: np.ndarray, data):
         """(M_cal, g_cal) en las articulaciones con modelo."""
@@ -326,6 +521,7 @@ class Controlador:
         self.vel.reiniciar()
         self.pendiente.reiniciar()
         self._mov = None
+        self.ise[:] = 0.0
         # integradores: la primera corriente es la de gravedad
         self.gpi.reiniciar(self._v_gravedad())
         rampa = float(self.cfg.lazo['rampa_gravedad'])
@@ -441,6 +637,18 @@ class Controlador:
         dada = lambda x: x is not None and not np.isnan(x) and x > 0.0  # noqa
         por_tiempo = dada(duracion) or (not dada(pct)
                                         and self.modo_tray == 'tiempo')
+        destino = np.round(np.degrees(self.a_usuario(objetivo)), 2).tolist()
+        if not self.generar_trayectoria:
+            # Sin generador: escalón en la referencia (para pruebas).
+            nueva = TrayectoriaNonica(self.traj.v_max, self.traj.a_max,
+                                      self.traj.t_min, self.traj.j_max)
+            nueva.fijar(objetivo)
+            nueva.t0 = t
+            texto = (f'Objetivo {destino}° como ESCALÓN (generación de '
+                     f'trayectoria apagada)')
+            if avisos:
+                texto += ' | ' + '; '.join(avisos)
+            return True, texto, nueva
         if por_tiempo:
             pedida = float(duracion) if dada(duracion) else \
                 self.duracion_defecto
@@ -449,7 +657,7 @@ class Controlador:
                 avisos.append(f'duración {pedida:.2f} s fuera de '
                               f'[{self.traj.t_min:.2f}, '
                               f'{self.duracion_max:.0f}] s; uso {t_obj:.2f} s')
-            pct_ok = self.pct_max          # límite físico (v_max_fisica)
+            p = 1.0
         else:
             pct = self.pct_defecto if not dada(pct) else float(pct)
             pct_ok = float(np.clip(pct, self.pct_min, self.pct_max))
@@ -457,39 +665,65 @@ class Controlador:
                 avisos.append(f'velocidad {pct:.0f} % fuera de rango; uso '
                               f'{pct_ok:.0f} %')
             t_obj = 0.0
+            p = pct_ok / 100.0
         q0, v0, a0, j0, s0 = self._estado_referencia(t)
-        nueva = TrayectoriaNonica(self.traj.v_max, self.traj.a_max,
-                                  self.traj.t_min, self.traj.j_max)
+        v_cap, a_cap, j_cap = self._topes(objetivo - q0, p, por_tiempo)
+        nueva = TrayectoriaNonica(v_cap, a_cap, self.traj.t_min, j_cap)
         t_modo = 0.0
         if self.shaper.activo:
             t_modo = duracion_minima_modo(
                 self.shaper.frecuencia_hz,
                 float(self.cfg.shaper['ciclos_modo_min']))
-        escala = pct_ok / 100.0
         t_base = max(t_modo, t_obj)
-        T = nueva.planear(t, q0, v0, a0, objetivo, escala, j0, s0, t_base)
+        T = nueva.planear(t, q0, v0, a0, objetivo, 1.0, j0, s0, t_base)
         if por_tiempo and T > t_obj * 1.001:
             avisos.append(f'pediste {t_obj:.2f} s, pero la velocidad o '
                           f'aceleración máxima pide al menos {T:.2f} s')
         alargada = False
-        if self.modelo is not None:
+        if self.modelo is not None and self.alargar_por_corriente:
             for _ in range(5):
                 t_req, msg = self._duracion_por_corriente(nueva)
                 if msg:
                     return False, msg, None
                 if t_req <= T * 1.001:
                     break
-                T = nueva.planear(t, q0, v0, a0, objetivo, escala, j0, s0,
+                T = nueva.planear(t, q0, v0, a0, objetivo, 1.0, j0, s0,
                                   max(t_base, t_req * 1.02))
                 alargada = True
-        modo = (f'en {t_obj:.2f} s' if por_tiempo else f'a {pct_ok:.0f} %')
-        texto = (f'Objetivo {np.round(np.degrees(self.a_usuario(objetivo)), 2).tolist()}° '
-                 f'{modo} (duración {T:.2f} s)')
+        if por_tiempo:
+            modo = f'en {t_obj:.2f} s'
+        else:
+            modo = (f'a {pct_ok:.0f} % ({p * self.velocidad_movimiento():.2f}'
+                    f' rad/s)')
+        texto = f'Objetivo {destino}° {modo} (duración {T:.2f} s)'
         if alargada:
             texto += ' — alargada para no exceder la corriente'
         if avisos:
             texto += ' | ' + '; '.join(avisos)
         return True, texto, nueva
+
+    def _topes(self, dq: np.ndarray, p: float, por_tiempo: bool):
+        """Velocidad, aceleración y jerk máximos para planear.
+
+        inf (o 0 en el jerk) = sin límite.
+
+        Modo velocidad: v = p · velocidad_movimiento para todas (y nunca
+        más que su propio límite en ese sentido), a = p² · a_max.
+        Modo tiempo: v = el límite de cada una en ese sentido, a = a_max.
+        """
+        usar = self._vel_activa()
+        v_dir = np.where(dq >= 0.0, self.v_lim_pos, self.v_lim_neg)
+        v_dir = np.where(usar, v_dir, np.inf)
+        if por_tiempo:
+            v_cap = v_dir
+            escala_a = 1.0
+        else:
+            v_cap = np.minimum(p * self.velocidad_movimiento(), v_dir)
+            escala_a = p * p
+        a_cap = np.where(usar, self.a_lim * escala_a, np.inf)
+        j_cap = np.where(usar & (self.j_lim > 0.0),
+                         self.j_lim * (1.0 if por_tiempo else p ** 3), 0.0)
+        return v_cap, a_cap, j_cap
 
     def _duracion_por_corriente(self, tr: TrayectoriaNonica,
                                 n_muestras: int = 40) -> Tuple[float, str]:
@@ -499,8 +733,9 @@ class Controlador:
         f_m = float(lazo['factor_inercia_sup'])
         f_g = float(lazo['factor_gravedad_sup'])
         sel = self.g_mod
+        lim_mag = np.minimum(self.limite, -self.limite_inf)
         lim = (float(lazo['margen_corriente_trayectoria'])
-               * self.limite[sel] * self.factor_limite[sel])
+               * lim_mag[sel] * self.factor_limite[sel])
         k = self.k_tau[sel]
         fc = self.fc[sel]
         T0 = tr.duration
@@ -512,7 +747,7 @@ class Controlador:
             a_term = np.abs(f_m * (m_cal @ qdd_m)) / k
             b_nom = np.abs(g_cal) / k + fc
             b_term = np.abs(f_g * g_cal) / k + fc
-            lim_fisico = self.limite[sel] * self.factor_limite[sel]
+            lim_fisico = lim_mag[sel] * self.factor_limite[sel]
             if np.any(b_nom >= lim_fisico):
                 j = int(np.argmax(b_nom - lim_fisico))
                 nom = self.movibles[self.k_gpi[sel[j]]].nombre
@@ -569,7 +804,7 @@ class Controlador:
         dt = self.dt_nominal if self.t_prev is None else t - self.t_prev
         dt = float(np.clip(dt, 0.2 * self.dt_nominal, 3.0 * self.dt_nominal))
         self.t_prev = t
-        self.watchdog = 'ok'
+        self.watchdog = 'ok' if self.watchdog_on else 'apagado'
         qd_est = self.vel.actualizar(self.q, dt)
 
         # referencia
@@ -582,6 +817,9 @@ class Controlador:
                                                               qdd_c)
         if self.estado != 'habilitado':
             return self._mando_abierto(t)
+        e = np.zeros(self.n)
+        e[self.k_med] = (self.q - self.q_d)[self.k_med]   # sólo las medidas
+        self.ise += e * e * dt
         cmd = self._ley(self.q, qd_est, dt, congelar=False)
         self._post_paso(t, cmd)
         return self._mando(cmd)
@@ -593,6 +831,9 @@ class Controlador:
             Mando a publicar, o None si no hay que hacer nada.
         """
         seg = self.cfg.seguridad
+        if not self.watchdog_on:
+            self.watchdog = 'apagado'
+            return None
         if edad > float(seg['watchdog_quitar']):
             self.watchdog = 'quitar'
             if self.estado == 'habilitado':
@@ -618,7 +859,8 @@ class Controlador:
         # justo después de abortar, el brazo trae inercia: se tolera el
         # doble de error mientras frena
         error_max = self.error_max * (2.0 if en_gracia else 1.0)
-        if np.any(np.abs(e) > error_max) and not congelar:
+        if self.limitar_error and np.any(np.abs(e) > error_max) and \
+                not congelar:
             j = int(np.argmax(np.abs(e)))
             motivo = (f'error de seguimiento de {math.degrees(e[j]):.1f}° en '
                       f'{self.nombres[kg[j]]}')
@@ -674,9 +916,13 @@ class Controlador:
         else:
             comp = self.fc * np.tanh(self.fc_gain * cmd_core)
         cmd_libre = cmd_core + comp
-        lim = self.limite * self.factor_limite
-        cmd = np.clip(cmd_libre, -lim, lim)
-        cmd = self.pendiente.aplicar(cmd, dt if dt > 0 else self.dt_nominal)
+        cmd = np.clip(cmd_libre, self.limite_inf * self.factor_limite,
+                      self.limite * self.factor_limite)
+        if self.limitar_pendiente:
+            cmd = self.pendiente.aplicar(cmd, dt if dt > 0 else
+                                         self.dt_nominal)
+        else:
+            self.pendiente.reiniciar(cmd)
         self.saturado = np.abs(cmd - cmd_libre) > 1e-9
         self.saturaciones += self.saturado.astype(int)
         if not congelar and dt > 0.0:
@@ -791,13 +1037,15 @@ class Controlador:
         self.wn_inicial[g] = self.gpi.wn()[g]
 
     def fijar(self, nombre: str, campo: str, valor: float) -> None:
-        """Cambia beta, alfa, armadura, alfa_gravedad, friccion_coulomb o
-        limite_mando de una articulación GPI (ya validado)."""
+        """Cambia beta, alfa, armadura, alfa_gravedad, friccion_coulomb,
+        limite_mando o limite_mando_inf de una articulación GPI (ya
+        validado)."""
         g = self.nombres_gpi_index(nombre)
         destino = {'beta': self.beta, 'alfa': self.alfa,
                    'armadura': self.armadura, 'alfa_gravedad': self.alfa_g,
                    'friccion_coulomb': self.fc,
-                   'limite_mando': self.limite}[campo]
+                   'limite_mando': self.limite,
+                   'limite_mando_inf': self.limite_inf}[campo]
         destino[g] = float(valor)
 
     def configurar_shaper(self, tipo: str, frecuencia_hz: float,
@@ -825,7 +1073,8 @@ class Controlador:
         d.watchdog = self.watchdog
         d.q = self.a_usuario(self.q)
         d.q_ref = self.a_usuario(self.q_d)
-        d.error = self.q - self.q_d
+        d.error = np.zeros(self.n)            # sin encoder: no hay error medido
+        d.error[self.k_med] = (self.q - self.q_d)[self.k_med]
         d.mando = self.ultimo_mando.copy()
         n = self.n
         d.phi_hat = np.full(n, np.nan)

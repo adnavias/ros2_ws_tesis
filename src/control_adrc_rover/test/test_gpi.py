@@ -3,7 +3,9 @@
 import numpy as np
 import pytest
 
-from control_adrc_rover.nucleo.gpi import GPI, Sintonia, ganancias_desde_polos
+from control_adrc_rover.nucleo.gpi import (GPI, Sintonia, analizar_robustez,
+                                           ganancias_desde_polos,
+                                           recomendaciones)
 
 
 def test_ganancias_son_coeficientes_del_producto():
@@ -113,11 +115,13 @@ def test_zeta_1_equivale_a_polos_dobles():
     assert list(z.polos) == pytest.approx([8.0, 8.0, 32.0, 32.0])
 
 
-def test_vista_zeta_de_polos_cualesquiera_es_exacta():
-    p = Sintonia.desde_polos([3.0, 10.0, 30.0, 40.0])
-    z = Sintonia.desde_zeta(p.wn, p.zeta, p.eps, p.zeta_observador)
+def test_vista_zeta_exacta_si_los_pares_tienen_el_mismo_zeta():
+    p = Sintonia.desde_polos([4.0, 16.0, 16.0, 64.0])   # ζ = 1.25 en ambos
+    assert p.vista_zeta_exacta()
+    z = Sintonia.desde_zeta(p.wn, p.zeta, p.eps)
     assert z.coeficientes() == pytest.approx(p.coeficientes())
-    assert z.polos_reales()
+    q = Sintonia.desde_polos([3.0, 10.0, 30.0, 40.0])
+    assert not q.vista_zeta_exacta()                     # aproximada
 
 
 def test_zeta_menor_que_1_da_polos_complejos_y_aviso():
@@ -130,24 +134,48 @@ def test_zeta_menor_que_1_da_polos_complejos_y_aviso():
 
 
 def test_zeta_mayor_que_1_polos_reales_y_mas_lentos():
-    z = Sintonia.desde_zeta(8.0, 1.5, 0.25, zeta_observador=1.0)
+    z = Sintonia.desde_zeta(8.0, 1.5, 0.25)
     assert z.polos_reales()
     assert min(z.polos) == pytest.approx(8.0 * (1.5 - np.sqrt(1.25)))
 
 
 @pytest.mark.parametrize('mala', [
-    dict(wn=8.0, zeta=1.0, eps=1.5),     # observador más lento
-    dict(wn=8.0, zeta=0.05, eps=0.25),   # ζ fuera de rango
     dict(wn=-1.0, zeta=1.0, eps=0.25),
+    dict(wn=8.0, zeta=0.0, eps=0.25),    # ζ <= 0: polinomio no estable
+    dict(wn=8.0, zeta=1.0, eps=0.0),
 ])
-def test_validacion_de_zeta(mala):
+def test_validacion_de_zeta_solo_lo_imposible(mala):
     with pytest.raises(ValueError):
         Sintonia(modo='zeta', **mala).validar()
 
 
-def test_validacion_dt_usa_el_modulo_del_polo():
-    with pytest.raises(ValueError, match='dt'):
+@pytest.mark.parametrize('rara', [
+    dict(wn=8.0, zeta=1.0, eps=1.5),     # observador más lento: se avisa
+    dict(wn=8.0, zeta=0.1, eps=0.25),    # ζ muy bajo: se avisa
+])
+def test_sintonias_raras_se_permiten_con_recomendacion(rara):
+    s = Sintonia.desde_zeta(**rara)
+    s.validar(0.005)
+    r = recomendaciones(s, 0.005)
+    assert r and 'dentro de lo recomendado' not in r[0]
+
+
+def test_validacion_dt_rechaza_lazo_inestable_con_modelo_perfecto():
+    with pytest.raises(ValueError, match='inestable'):
         Sintonia.desde_zeta(10.0, 1.0, 0.05).validar(0.005)   # wp = 200
+
+
+def test_analisis_de_robustez_coincide_con_la_guia():
+    a = analizar_robustez(Sintonia.desde_polos([8.0, 8.0, 32.0, 32.0]),
+                          0.005)
+    d1, d2 = a['por_retardo']
+    assert d1['estable'][0] == pytest.approx(0.15, abs=0.02)
+    assert d1['estable'][1] == pytest.approx(5.0, abs=0.3)
+    assert d2['estable'][1] == pytest.approx(3.1, abs=0.2)
+    assert d1['bien_amortiguado'] == pytest.approx([0.7, 1.3], abs=0.06)
+    b = analizar_robustez(Sintonia.desde_polos([10.0, 10.0, 50.0, 50.0]),
+                          0.005)
+    assert b['por_retardo'][1]['bien_amortiguado'] is None
 
 
 @pytest.mark.parametrize('zeta', [0.8, 1.0, 1.3])
@@ -167,12 +195,11 @@ def test_zeta_bajo_sobrepasa_mas_que_zeta_1():
 
 
 def test_escalar_y_fijar_wn_conservan_la_forma():
-    g = GPI([Sintonia.desde_zeta(8.0, 0.9, 0.2, 1.2)])
+    g = GPI([Sintonia.desde_zeta(8.0, 0.9, 0.2)])
     g.escalar(0, 0.5)
     s = g.sintonias[0]
     assert s.modo == 'zeta' and s.wn == pytest.approx(4.0)
-    assert (s.zeta, s.eps, s.zeta_observador) == pytest.approx((0.9, 0.2,
-                                                                1.2))
+    assert (s.zeta, s.eps) == pytest.approx((0.9, 0.2))
     g.fijar_wn(0, 6.0)
     assert g.wn()[0] == pytest.approx(6.0)
     g2 = GPI(np.array([[4.0, 5.0, 20.0, 30.0]]))

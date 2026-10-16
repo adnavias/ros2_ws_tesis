@@ -11,6 +11,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/CargarPerfil.srv"
   "srv/GuardarConfiguracion.srv"
   "srv/Configuracion.srv"
+  "srv/Comando.srv"
   "action/MoverA.action"
   "action/Autotune.action"
   DEPENDENCIES std_msgs action_msgs

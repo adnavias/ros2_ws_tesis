@@ -33,6 +33,7 @@ def test_autotune_identifica_y_termina(cargar):
                     escala_masa={'Joint_2': 1.2, 'Joint_3': 1.2},
                     armadura=arm_real, k_tau=k_real,
                     i0=np.array([0.25, 0.497, 0.497]), retardo_muestras=2)
+    polos_antes = [s.polos for s in ctrl.gpi.sintonias]
     at = None
     t, dt = 0.0, ctrl.dt_nominal
     while t < 400.0:
@@ -51,6 +52,8 @@ def test_autotune_identifica_y_termina(cargar):
     # inercia total "vista" (K_hat/K_real)·(alfa M + J_a) ≈ la identificada
     assert 0.6 < r2['alfa'] < 1.6
     assert 0.6 < r2['beta'] <= 1.0
-    assert len(r2['polos']) == 4
+    # por defecto el autotuning NO toca las ganancias (sólo modelo y beta)
+    assert 'polos' not in r2
+    assert [s.polos for s in ctrl.gpi.sintonias] == polos_antes
     assert ctrl.observador is None
     assert ctrl.factor_limite == pytest.approx(np.ones(3))

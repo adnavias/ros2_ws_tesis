@@ -58,8 +58,8 @@ por_defecto:
   # Ganancias del GPI. Dos formas (se elige con `sintonia`; cada
   # articulación puede usar la suya):
   #   sintonia: "polos" -> los 4 polos reales λi [rad/s]: p(s) = Π (s + λi)
-  #   sintonia: "zeta"  -> p(s) = (s²+2ζ wn s+wn²)(s²+2ζo wp s+wp²),
-  #                        wp = wn/eps, ζo = zeta_observador (0 = ζ)
+  #   sintonia: "zeta"  -> p(s) = (s²+2ζ wn s+wn²)(s²+2ζ wp s+wp²),
+  #                        wp = wn/eps (el observador usa el mismo ζ)
   # [8, 8, 32, 32] es lo mismo que wn 8.0, zeta 1.0, eps 0.25: sin
   # sobreimpulso y estable para 0.15 < kappa < ~3 con 1-2 muestras de
   # retardo (ver la guía, sec. 10.3 y 13.1). Con zeta < 1 los polos son
@@ -70,8 +70,12 @@ por_defecto:
   wn: 8.0                        # (modo zeta) ancho de banda del lazo [rad/s]
   zeta: 1.0                      # (modo zeta) amortiguamiento del par lento
   eps: 0.25                      # (modo zeta) wn / w_observador, 0 < eps <= 1
-  zeta_observador: 0.0           # (modo zeta) 0 = igual a zeta
   beta: 1.0                      # control con beta * M (beta <= 1)
+  # Límites de velocidad y posición (pestaña Límites de la interfaz). Por
+  # defecto: velocidad_max = v_max_fisica, velocidad_min = -v_max_fisica,
+  # aceleracion_max = a_max_100pct, posicion_min/max = los del URDF.
+  limitar_velocidad: true
+  limitar_posicion: true
   ancho_friccion: 0.1            # [A] suavizado de la compensación
   pendiente_max: 200.0           # [A/s] límite de pendiente del mando
   margen_limite: 0.05            # [rad] pared virtual antes del límite URDF
@@ -127,14 +131,23 @@ lazo:
   modelo_friccion: "zona_muerta" # zona_muerta (como actuador_sim) | velocidad
 
 trayectoria:
-  factor_100pct: 0.5             # 100 % = 0.5 * v_max_fisica
-  velocidad_pct_defecto: 50.0
+  # 100 % = velocidad_movimiento [rad/s] para la articulación que más se
+  # mueve; 0 = automática (la menor velocidad máxima de las activas).
+  velocidad_movimiento: 0.0
+  velocidad_pct_defecto: 50.0    # 1..100 %
   modo: "velocidad"              # velocidad (%) | tiempo (todas tardan duracion_defecto)
   duracion_defecto: 2.0          # [s] modo tiempo
   duracion_max: 60.0             # [s]
   velocidad_pct_min: 1.0
   duracion_minima: 0.5           # [s]
   objetivo_fuera_de_rango: "recortar"   # recortar | rechazar
+  generar: true                  # false = escalón (sin trayectoria; pruebas)
+
+limites:
+  habilitados: true              # false = sin límites de velocidad ni posición
+
+ganancias:
+  predeterminada: "polos"        # polos | zeta: cómo se muestran en Inicio
 
 seguridad:
   paro_accion: "sin_corriente"   # sin_corriente | congelar
@@ -144,6 +157,12 @@ seguridad:
   # "sin_corriente" corta la corriente de inmediato.
   accion_error: "sostener"
   gracia_aborto: 1.5             # [s] tras abortar se tolera 2x el error mientras frena
+  # Interruptores (pestaña Límites > Seguridad)
+  watchdog: true                 # vigila que llegue la medición
+  alargar_por_corriente: true    # alarga trayectorias que saturarían la corriente
+  limitar_error: true            # usa error_max_deg
+  limitar_pendiente: true        # usa pendiente_max
+  filtrar_saltos: true           # rechaza saltos del encoder > salto_max
 
 shaper:
   tipo: "ninguno"                # ninguno | zv | zvd | ei
@@ -174,6 +193,9 @@ autotune:
   wn_max: 20.0
   margen_wn: 0.35                # queda 35 % abajo del wn que oscila
   amplitud_wn_deg: 2.0
+  # El autotuning sólo calibra el modelo (alfa, armadura, fricción,
+  # alfa_g) y beta. Con true también sube wn hasta que oscila (etapa 3).
+  ajustar_ancho_banda: false
   # Posturas de identificación en URDF [rad] (q2 = 0 vertical hacia
   # arriba, q2 = -1.5707 horizontal hacia adelante). Las articulaciones que
   # no aparecen se quedan donde están. VERIFICA que no choquen con el rover.

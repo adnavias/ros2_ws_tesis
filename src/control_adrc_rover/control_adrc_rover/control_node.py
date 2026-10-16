@@ -32,16 +32,30 @@ Interfaces (prefijo ~ = /adrc_simple/):
         ~/habilitar (SetBool), ~/paro_emergencia (Trigger),
         ~/liberar_paro (Trigger), ~/modo_calibracion (SetBool),
         ~/cargar_perfil (CargarPerfil), ~/guardar_configuracion
-        (GuardarConfiguracion), ~/estimar_modo (Trigger)
+        (GuardarConfiguracion), ~/estimar_modo (Trigger),
+        ~/configuracion (Configuracion), ~/comando (Comando: detener,
+        fijar_cero, reiniciar_ise, probar, analizar)
     Acciones
         ~/mover_a (MoverA), ~/autotune (Autotune)
     Parámetros dinámicos (validados)
-        <J>.sintonia (polos | zeta), <J>.polos, <J>.wn, <J>.zeta,
-        <J>.eps, <J>.zeta_observador, <J>.beta, <J>.alfa, <J>.armadura,
-        <J>.alfa_gravedad, <J>.friccion_coulomb, <J>.limite_mando,
-        velocidad_pct_defecto, trayectoria.modo, trayectoria.duracion_defecto,
-        shaper.tipo, shaper.frecuencia_hz, shaper.amortiguamiento,
-        shaper.tolerancia_ei, supervisor.habilitado
+        Ganancias: <J>.sintonia (polos | zeta), <J>.polos, <J>.wn,
+        <J>.zeta, <J>.eps, sintonia.predeterminada
+        Calibración: <J>.beta, <J>.alfa, <J>.armadura, <J>.alfa_gravedad,
+        <J>.friccion_coulomb
+        Límites: <J>.limite_mando, <J>.limite_mando_inf [A],
+        <J>.velocidad_max, <J>.velocidad_min [rad/s], <J>.aceleracion_max,
+        <J>.limitar_velocidad, <J>.posicion_min, <J>.posicion_max [rad,
+        URDF; ±inf = sin límite], <J>.limitar_posicion, limites.habilitados
+        Movimiento: velocidad_pct_defecto (1..100), trayectoria.modo,
+        trayectoria.duracion_defecto, trayectoria.velocidad_movimiento
+        [rad/s, 0 = automática], trayectoria.generar
+        Seguridad: seguridad.watchdog, seguridad.alargar_por_corriente,
+        seguridad.limitar_error, seguridad.error_max_deg,
+        seguridad.accion_error, seguridad.limitar_pendiente,
+        seguridad.filtrar_saltos, seguridad.paro_accion,
+        supervisor.habilitado
+        Conformador: shaper.tipo, shaper.frecuencia_hz,
+        shaper.amortiguamiento, shaper.tolerancia_ei
 
 Autor: Adán Medina Covarrubias
 """
@@ -74,12 +88,13 @@ from std_srvs.srv import SetBool, Trigger
 from control_adrc_interfaces.action import Autotune as AutotuneAccion
 from control_adrc_interfaces.action import MoverA
 from control_adrc_interfaces.msg import EstadoControl
-from control_adrc_interfaces.srv import (CargarPerfil, Configuracion,
-                                         GuardarConfiguracion)
+from control_adrc_interfaces.srv import (CargarPerfil, Comando,
+                                         Configuracion, GuardarConfiguracion)
 from control_adrc_rover.nucleo import config as cfgmod
 from control_adrc_rover.nucleo.autotune import Autotune
 from control_adrc_rover.nucleo.controlador import Controlador
-from control_adrc_rover.nucleo.gpi import MODOS_SINTONIA, Sintonia
+from control_adrc_rover.nucleo.gpi import (MODOS_SINTONIA, Sintonia,
+                                           analizar_robustez)
 from control_adrc_rover.nucleo.shaper import estimar_modo
 from control_adrc_rover.rutas import ruta_ajustes, ruta_capa
 
@@ -100,11 +115,11 @@ except ImportError:  # pragma: no cover
 # Rangos válidos de los parámetros editables por articulación
 RANGOS = {'beta': (0.05, 1.5), 'alfa': (0.05, 20.0), 'armadura': (0.0, 20.0),
           'alfa_gravedad': (0.0, 3.0), 'friccion_coulomb': (0.0, 5.0),
-          'limite_mando': (0.01, 1e9)}
+          'limite_mando': (0.01, 1e9), 'limite_mando_inf': (-1e9, -0.01)}
 CAMPOS_ARTICULACION = tuple(RANGOS)
 # Campos que definen la sintonía del GPI. Si en una misma llamada llegan
 # varios de una articulación se combinan: `polos` pasa a modo polos,
-# wn/zeta/eps/zeta_observador pasan a modo zeta, y `sintonia` elige el
+# wn/zeta/eps pasan a modo zeta, y `sintonia` elige el
 # modo explícitamente (los valores que no lleguen se toman de la vista
 # equivalente de la sintonía actual).
 # Lo que se puede editar de la plataforma desde la interfaz (se guarda en
@@ -120,8 +135,19 @@ EDITABLE_ARTICULACION = {
     'postura_encendido_urdf': float, 'nombre_en_estado': str,
     'nombre_en_mando': str, 'unidad_posicion': str,
 }
-CAMPOS_SINTONIA = ('sintonia', 'polos', 'wn', 'zeta', 'eps',
-                   'zeta_observador')
+CAMPOS_SINTONIA = ('sintonia', 'polos', 'wn', 'zeta', 'eps')
+# Límites de movimiento por articulación (se combinan por articulación)
+CAMPOS_LIM_POS = ('posicion_min', 'posicion_max', 'limitar_posicion')
+CAMPOS_LIM_VEL = ('velocidad_min', 'velocidad_max', 'aceleracion_max',
+                  'limitar_velocidad')
+# Interruptores de seguridad: parámetro -> atributo del controlador
+INTERRUPTORES = {'seguridad.watchdog': 'watchdog_on',
+                 'seguridad.alargar_por_corriente': 'alargar_por_corriente',
+                 'seguridad.limitar_error': 'limitar_error',
+                 'seguridad.limitar_pendiente': 'limitar_pendiente',
+                 'seguridad.filtrar_saltos': 'filtrar_saltos',
+                 'trayectoria.generar': 'generar_trayectoria'}
+GRAD2 = (180.0 / math.pi) ** 2
 
 
 class _DumperAjustes(yaml.SafeDumper):
@@ -171,6 +197,9 @@ class NodoControl(NodoBase):
         self._k_paso = 0
         self._imu: deque = deque(maxlen=4000)
         self._ultimo_log = 0.0
+        self.version_config = 0
+        self._detenciones = 0
+        self._prueba = {'activa': False, 'texto': '', 'parar': False}
 
         qos_latch = QoSProfile(depth=1,
                                durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -191,6 +220,7 @@ class NodoControl(NodoBase):
              self._srv_guardar),
             (Trigger, '~/estimar_modo', self._srv_estimar_modo),
             (Configuracion, '~/configuracion', self._srv_configuracion),
+            (Comando, '~/comando', self._srv_comando),
         ]
         for tipo, nombre, cb in srv:
             self.create_service(tipo, nombre, cb, callback_group=self.cb_srv)
@@ -275,6 +305,7 @@ class NodoControl(NodoBase):
         self.plataforma = self.nombre_plataforma
         self._crear_interfaz(cfg)
         self._declarar_dinamicos(cfg)
+        self.version_config += 1
         self.get_logger().info(
             f'Configurado: brazo "{cfg.nombre}" | {cfg.resumen()} | '
             f'archivos {cfg.archivos}')
@@ -446,7 +477,8 @@ class NodoControl(NodoBase):
         self._cargando_params = True
         try:
             self._declarar('velocidad_pct_defecto', float(c.pct_defecto),
-                           '% de velocidad por defecto',
+                           '% de velocidad por defecto (100 % = '
+                           'trayectoria.velocidad_movimiento)',
                            (c.pct_min, c.pct_max))
             self._declarar('trayectoria.modo', c.modo_tray,
                            'velocidad (%) | tiempo (s)')
@@ -454,6 +486,48 @@ class NodoControl(NodoBase):
                            float(c.duracion_defecto),
                            'Duración por defecto en modo tiempo [s]',
                            (c.traj.t_min, c.duracion_max))
+            self._declarar('trayectoria.velocidad_movimiento',
+                           float(c.v_mov_pedida),
+                           'Velocidad del 100 % [rad/s] (0 = automática: la '
+                           'menor velocidad máxima de las activas)',
+                           (0.0, 1000.0))
+            self._declarar('sintonia.predeterminada',
+                           str(cfg.ganancias['predeterminada']),
+                           'Vista de ganancias de Inicio: polos | zeta')
+            self._declarar('limites.habilitados', bool(c.limites_on),
+                           'false: sin límites de velocidad ni posición')
+            for nombre, attr in INTERRUPTORES.items():
+                self._declarar(nombre, bool(getattr(c, attr)),
+                               f'Interruptor de seguridad ({attr})')
+            self._declarar('seguridad.error_max_deg',
+                           math.degrees(c.error_max),
+                           'Error de seguimiento máximo [°]', (0.5, 360.0))
+            self._declarar('seguridad.accion_error', str(c.accion_error),
+                           'sostener | sin_corriente')
+            self._declarar('seguridad.paro_accion', str(c.paro_accion),
+                           'sin_corriente | congelar')
+            for k, a in enumerate(c.movibles):
+                n = a.nombre
+                self._declarar(f'{n}.velocidad_max', float(c.v_lim_pos[k]),
+                               'Velocidad máxima positiva [rad/s]',
+                               (1e-3, 1000.0))
+                self._declarar(f'{n}.velocidad_min', float(-c.v_lim_neg[k]),
+                               'Velocidad máxima negativa [rad/s] (< 0)',
+                               (-1000.0, -1e-3))
+                self._declarar(f'{n}.aceleracion_max', float(c.a_lim[k]),
+                               'Aceleración máxima [rad/s^2]', (1e-3, 1e4))
+                self._declarar(f'{n}.limitar_velocidad',
+                               bool(c.limitar_vel[k]),
+                               'Usar los límites de velocidad y aceleración')
+                self._declarar(f'{n}.posicion_min', float(c.pos_min[k]),
+                               'Límite inferior de posición [rad, URDF] '
+                               '(-inf = sin límite)')
+                self._declarar(f'{n}.posicion_max', float(c.pos_max[k]),
+                               'Límite superior de posición [rad, URDF] '
+                               '(inf = sin límite)')
+                self._declarar(f'{n}.limitar_posicion',
+                               bool(c.limitar_pos[k]),
+                               'Usar los límites de posición (y paredes)')
             for g, k in enumerate(c.k_gpi):
                 a = c.movibles[k]
                 n = a.nombre
@@ -464,18 +538,11 @@ class NodoControl(NodoBase):
                                'Polos reales λ1..λ4 del GPI [rad/s] '
                                '(modo polos)')
                 self._declarar(f'{n}.wn', float(st.wn),
-                               'Ancho de banda del lazo [rad/s] (modo zeta)',
-                               (0.1, 200.0))
+                               'Ancho de banda del lazo [rad/s] (modo zeta)')
                 self._declarar(f'{n}.zeta', float(st.zeta),
-                               'Amortiguamiento del par lento (modo zeta)',
-                               (0.2, 5.0))
+                               'Amortiguamiento (modo zeta)')
                 self._declarar(f'{n}.eps', float(st.eps),
-                               'wn / w_observador, 0 < eps <= 1 (modo zeta)',
-                               (0.01, 1.0))
-                self._declarar(f'{n}.zeta_observador',
-                               float(st.zeta_observador),
-                               'Amortiguamiento del observador (0 = zeta)',
-                               (0.0, 5.0))
+                               'wn / w_observador (modo zeta)')
                 self._declarar(f'{n}.beta', float(c.beta[g]),
                                'Margen de inercia (control con beta*M)',
                                RANGOS['beta'])
@@ -491,8 +558,12 @@ class NodoControl(NodoBase):
                                'Compensación de fricción [A o N·m]',
                                (0.0, 5.0))
                 self._declarar(f'{n}.limite_mando', float(c.limite[g]),
-                               'Límite del mando [A o N·m]',
+                               'Máximo del mando [A o N·m]',
                                (0.01, self._limite_max(a)))
+                self._declarar(f'{n}.limite_mando_inf',
+                               float(c.limite_inf[g]),
+                               'Mínimo del mando [A o N·m] (< 0)',
+                               (-self._limite_max(a), -0.01))
             sh = cfg.shaper
             self._declarar('shaper.tipo', str(sh['tipo']),
                            'ninguno | zv | zvd | ei')
@@ -528,6 +599,9 @@ class NodoControl(NodoBase):
         c = self.ctrl
         cambios = []
         sintonias: Dict[str, dict] = {}
+        lim_pos: Dict[str, dict] = {}
+        lim_vel: Dict[str, dict] = {}
+        global_lim = None
         for p in params:
             nombre = p.name
             if nombre in ('brazo', 'plataforma', 'archivo_ajustes',
@@ -557,6 +631,39 @@ class NodoControl(NodoBase):
                                          f'{c.duracion_max}] s')
                     cambios.append(lambda v=v: setattr(
                         c, 'duracion_defecto', v))
+                elif nombre == 'trayectoria.velocidad_movimiento':
+                    v = float(p.value)
+                    if not v >= 0.0:
+                        raise ValueError('debe ser >= 0 (0 = automática)')
+                    cambios.append(lambda v=v: setattr(c, 'v_mov_pedida', v))
+                elif nombre == 'sintonia.predeterminada':
+                    v = str(p.value)
+                    if v not in MODOS_SINTONIA:
+                        raise ValueError(f'usa uno de {list(MODOS_SINTONIA)}')
+                    cambios.append(lambda v=v: c.cfg.ganancias.__setitem__(
+                        'predeterminada', v))
+                elif nombre == 'limites.habilitados':
+                    global_lim = bool(p.value)
+                elif nombre in INTERRUPTORES:
+                    cambios.append(lambda k=INTERRUPTORES[nombre],
+                                   v=bool(p.value):
+                                   c.configurar_seguridad(**{k: v}))
+                elif nombre == 'seguridad.error_max_deg':
+                    v = float(p.value)
+                    if not v > 0.0:
+                        raise ValueError('debe ser > 0')
+                    cambios.append(lambda v=v: setattr(c, 'error_max',
+                                                       math.radians(v)))
+                elif nombre == 'seguridad.accion_error':
+                    v = str(p.value)
+                    if v not in ('sostener', 'sin_corriente'):
+                        raise ValueError('usa sostener | sin_corriente')
+                    cambios.append(lambda v=v: setattr(c, 'accion_error', v))
+                elif nombre == 'seguridad.paro_accion':
+                    v = str(p.value)
+                    if v not in cfgmod.PAROS:
+                        raise ValueError(f'usa uno de {list(cfgmod.PAROS)}')
+                    cambios.append(lambda v=v: setattr(c, 'paro_accion', v))
                 elif nombre.startswith('shaper.'):
                     cambios.append(self._cambio_shaper(nombre, p.value))
                 elif nombre == 'supervisor.habilitado':
@@ -566,6 +673,10 @@ class NodoControl(NodoBase):
                     art, campo = nombre.split('.', 1)
                     if campo in CAMPOS_SINTONIA:
                         sintonias.setdefault(art, {})[campo] = p.value
+                    elif campo in CAMPOS_LIM_POS:
+                        lim_pos.setdefault(art, {})[campo] = p.value
+                    elif campo in CAMPOS_LIM_VEL:
+                        lim_vel.setdefault(art, {})[campo] = p.value
                     else:
                         cambios.append(self._cambio_articulacion(
                             art, campo, p.value))
@@ -578,11 +689,90 @@ class NodoControl(NodoBase):
             except (ValueError, KeyError, TypeError) as exc:
                 return SetParametersResult(successful=False,
                                            reason=f'{art}: {exc}')
+        try:
+            cambios.extend(self._cambios_limites(lim_pos, lim_vel,
+                                                 global_lim))
+        except (ValueError, KeyError, TypeError) as exc:
+            return SetParametersResult(successful=False, reason=str(exc))
         with self.lock:
             for aplicar in cambios:
                 if aplicar is not None:
                     aplicar()
+        self.version_config += 1
         return SetParametersResult(successful=True)
+
+    def _cambios_limites(self, lim_pos: Dict[str, dict],
+                         lim_vel: Dict[str, dict], global_lim):
+        """Valida los límites de posición y velocidad pedidos.
+
+        Se combinan con los actuales; devuelve las funciones que los
+        aplican (no aplica nada si alguno es inválido).
+        """
+        c = self.ctrl
+        cambios = []
+        sin_lim = lambda v, signo: (signo * math.inf if v is None or  # noqa
+                                    math.isnan(float(v)) else float(v))
+        habil = c.limites_on if global_lim is None else global_lim
+        for art, campos in lim_pos.items():
+            if art not in c.nombres:
+                raise KeyError(f'{art} no es una articulación activa')
+            k = c.nombres.index(art)
+            pmin = sin_lim(campos.get('posicion_min', c.pos_min[k]), -1.0)
+            pmax = sin_lim(campos.get('posicion_max', c.pos_max[k]), 1.0)
+            lim = bool(campos.get('limitar_posicion', c.limitar_pos[k]))
+            if not pmin < pmax:
+                raise ValueError(f'{art}: el mínimo de posición debe ser '
+                                 f'menor que el máximo')
+            if lim and habil:
+                self._verificar_dentro(k, pmin, pmax)
+            cambios.append(lambda art=art, a=pmin, b=pmax, on=lim:
+                           c.fijar_limite_posicion(art, a, b, on))
+        for art, campos in lim_vel.items():
+            if art not in c.nombres:
+                raise KeyError(f'{art} no es una articulación activa')
+            k = c.nombres.index(art)
+            vmin = float(campos.get('velocidad_min', -c.v_lim_neg[k]))
+            vmax = float(campos.get('velocidad_max', c.v_lim_pos[k]))
+            amax = float(campos.get('aceleracion_max', c.a_lim[k]))
+            lim = bool(campos.get('limitar_velocidad', c.limitar_vel[k]))
+            if not (vmax > 0.0 > vmin) or not amax > 0.0:
+                raise ValueError(f'{art}: debe cumplirse velocidad mín < 0 < '
+                                 f'máx y aceleración > 0')
+            cambios.append(lambda art=art, a=vmin, b=vmax, m=amax, on=lim:
+                           c.fijar_limite_velocidad(art, a, b, m, on))
+        if global_lim is not None:
+            if global_lim:
+                for k in range(c.n):
+                    nom = c.nombres[k]
+                    pmin, pmax = c.pos_min[k], c.pos_max[k]
+                    lim = c.limitar_pos[k]
+                    if nom in lim_pos:
+                        continue              # ya se revisó arriba
+                    if lim:
+                        self._verificar_dentro(k, pmin, pmax)
+            cambios.append(lambda v=global_lim:
+                           c.fijar_limites_globales(v))
+        return cambios
+
+    def _verificar_dentro(self, k: int, pmin: float, pmax: float) -> None:
+        """ValueError si la postura actual queda fuera de [pmin, pmax].
+
+        Se cuenta el margen de la pared virtual: encender ese límite daría
+        un tirón.
+        """
+        c = self.ctrl
+        if not c.cero_fijado:
+            return
+        q = float(c.q[k])
+        m = float(c.margen[k])
+        if q < pmin + m or q > pmax - m:
+            off = float(c.offset_usuario()[k])
+            raise ValueError(
+                f'{c.nombres[k]}: la postura actual '
+                f'({math.degrees(q - off):.1f}°) queda fuera del rango '
+                f'[{math.degrees(pmin - off):.1f}, '
+                f'{math.degrees(pmax - off):.1f}]° (margen '
+                f'{math.degrees(m):.1f}°); muévela primero')
 
     def _cambio_articulacion(self, art: str, campo: str, valor):
         c = self.ctrl
@@ -597,6 +787,10 @@ class NodoControl(NodoBase):
             if campo == 'limite_mando' and v > self._limite_max(a) + 1e-9:
                 raise ValueError(f'supera el máximo del motor '
                                  f'({self._limite_max(a):.2f})')
+            if campo == 'limite_mando_inf' and \
+                    -v > self._limite_max(a) + 1e-9:
+                raise ValueError(f'supera el máximo del motor '
+                                 f'(-{self._limite_max(a):.2f})')
             if campo == 'beta' and v < 0.6:
                 self.get_logger().warning(
                     f'{art}: beta={v} < 0.6; con kappa bajo el lazo pierde '
@@ -633,10 +827,8 @@ class NodoControl(NodoBase):
             nueva = Sintonia.desde_zeta(
                 float(campos.get('wn', actual.wn)),
                 float(campos.get('zeta', actual.zeta)),
-                float(campos.get('eps', actual.eps)),
-                float(campos.get('zeta_observador',
-                                 actual.zeta_observador)))
-        nueva.validar(c.dt_nominal, wn_min=0.5)
+                float(campos.get('eps', actual.eps)))
+        nueva.validar(c.dt_nominal)
         for aviso in nueva.advertencias():
             self.get_logger().warning(f'{art}: {aviso}')
 
@@ -831,6 +1023,14 @@ class NodoControl(NodoBase):
         lim = np.full(ctrl.n, np.nan)
         lim[ctrl.k_gpi] = ctrl.limite * ctrl.factor_limite
         m.limite_mando = f(lim)
+        lim[ctrl.k_gpi] = ctrl.limite_inf * ctrl.factor_limite
+        m.limite_mando_inf = f(lim)
+        off = ctrl.offset_usuario()
+        m.pos_min_deg = f(np.where(np.isfinite(ctrl.lo),
+                                   np.degrees(ctrl.lo - off), np.nan))
+        m.pos_max_deg = f(np.where(np.isfinite(ctrl.hi),
+                                   np.degrees(ctrl.hi - off), np.nan))
+        m.ise = f(ctrl.ise * GRAD2)
         m.phi_hat = f(d.phi_hat)
         m.kappa = f(d.kappa)
         m.wn = f(d.wn)
@@ -846,8 +1046,6 @@ class NodoControl(NodoBase):
         nan = float('nan')
         m.zeta = [float(s.zeta) if s else nan for s in st]
         m.eps = [float(s.eps) if s else nan for s in st]
-        m.zeta_observador = [float(s.zeta_observador) if s else nan
-                             for s in st]
         m.wn_sintonia = [float(s.wn) if s else nan for s in st]
         m.beta = f(d.beta)
         for campo, arr in (('alfa', ctrl.alfa), ('armadura', ctrl.armadura),
@@ -862,6 +1060,11 @@ class NodoControl(NodoBase):
         m.velocidad_pct_defecto = float(ctrl.pct_defecto)
         m.modo_trayectoria = ctrl.modo_tray
         m.duracion_defecto = float(ctrl.duracion_defecto)
+        m.velocidad_movimiento = float(ctrl.velocidad_movimiento())
+        m.sintonia_predeterminada = str(ctrl.cfg.ganancias['predeterminada'])
+        m.prueba_activa = bool(self._prueba['activa'])
+        m.prueba_texto = str(self._prueba['texto'])
+        m.version_config = int(self.version_config) % (2 ** 32)
         m.supervisor_habilitado = bool(ctrl.supervisor.habilitado)
         m.shaper_tipo = ctrl.shaper.tipo
         m.shaper_frecuencia_hz = float(ctrl.shaper.frecuencia_hz)
@@ -903,13 +1106,15 @@ class NodoControl(NodoBase):
     # Objetivos
     # ==================================================================
     def _mover(self, objetivo_usr: np.ndarray, pct: Optional[float],
-               duracion: Optional[float] = None):
+               duracion: Optional[float] = None, desde_prueba: bool = False):
         """Planea fuera del lazo y aplica con lock. Devuelve (ok, msg)."""
         ctrl = self.ctrl
         if ctrl is None or not self.activo:
             return False, 'El control no está activo'
         if self.autotune and not self.autotune.terminado:
             return False, 'Autotuning en curso: objetivo ignorado'
+        if self._prueba['activa'] and not desde_prueba:
+            return False, 'Prueba en curso: pulsa Detener antes de mover'
         with self.lock_plan:
             ok, msg, tr = ctrl.planear(objetivo_usr, pct, duracion=duracion)
             if ok:
@@ -1094,6 +1299,17 @@ class NodoControl(NodoBase):
                 'alfa_gravedad': round(float(c.alfa_g[g]), 4),
                 'friccion_coulomb': round(float(c.fc[g]), 4),
                 'limite_mando': round(float(c.limite[g]), 4),
+                'limite_mando_inf': round(float(c.limite_inf[g]), 4),
+            })
+        for k, n in enumerate(c.nombres):
+            arts.setdefault(n, {}).update({
+                'velocidad_max': round(float(c.v_lim_pos[k]), 4),
+                'velocidad_min': round(float(-c.v_lim_neg[k]), 4),
+                'aceleracion_max': round(float(c.a_lim[k]), 4),
+                'limitar_velocidad': bool(c.limitar_vel[k]),
+                'posicion_min': self._redondear(c.pos_min[k]),
+                'posicion_max': self._redondear(c.pos_max[k]),
+                'limitar_posicion': bool(c.limitar_pos[k]),
             })
         if incluir_estados:
             for a in self.cfg.articulaciones:
@@ -1103,13 +1319,32 @@ class NodoControl(NodoBase):
             'articulaciones': arts,
             'trayectoria': {'velocidad_pct_defecto': float(c.pct_defecto),
                             'modo': c.modo_tray,
-                            'duracion_defecto': float(c.duracion_defecto)},
+                            'duracion_defecto': float(c.duracion_defecto),
+                            'velocidad_movimiento': float(c.v_mov_pedida),
+                            'generar': bool(c.generar_trayectoria)},
+            'ganancias': {'predeterminada':
+                          str(c.cfg.ganancias['predeterminada'])},
+            'limites': {'habilitados': bool(c.limites_on)},
+            'seguridad': {
+                'watchdog': bool(c.watchdog_on),
+                'alargar_por_corriente': bool(c.alargar_por_corriente),
+                'limitar_error': bool(c.limitar_error),
+                'error_max_deg': round(math.degrees(c.error_max), 3),
+                'accion_error': str(c.accion_error),
+                'limitar_pendiente': bool(c.limitar_pendiente),
+                'filtrar_saltos': bool(c.filtrar_saltos),
+                'paro_accion': str(c.paro_accion)},
             'shaper': {'tipo': str(sh['tipo']),
                        'frecuencia_hz': float(sh['frecuencia_hz']),
                        'amortiguamiento': float(sh['amortiguamiento']),
                        'tolerancia_ei': float(sh['tolerancia_ei'])},
             'supervisor': {'habilitado': bool(c.supervisor.habilitado)},
         }
+
+    @staticmethod
+    def _redondear(x: float) -> float:
+        """Redondea para el YAML (±inf se escribe .inf / -.inf)."""
+        return float(x) if not math.isfinite(x) else round(float(x), 5)
 
     def _escribir_ajustes(self, ruta: str, datos: dict) -> None:
         """Escribe el YAML de ajustes con su encabezado (OSError si falla)."""
@@ -1210,7 +1445,76 @@ class NodoControl(NodoBase):
             'opciones': {'tipo_mando': list(cfgmod.TIPOS_MANDO_ROS),
                          'encoder': ['incremental', 'absoluto'],
                          'unidad_posicion': ['rad', 'deg']},
+            'limites': self._info_limites(),
+            'movimiento': self._info_movimiento(),
+            'seguridad': self._info_seguridad(),
+            'sintonia_predeterminada': str(cfg.ganancias['predeterminada']),
+            'version': int(self.version_config),
         }
+
+    def _info_limites(self) -> dict:
+        """Límites para la pestaña Límites.
+
+        Posición en grados del usuario; None = sin límite.
+        """
+        c = self.ctrl
+        off = c.offset_usuario()
+        grados = lambda x, k: (round(math.degrees(x - off[k]), 4)  # noqa
+                               if math.isfinite(x) else None)
+        arts = []
+        for k, a in enumerate(c.movibles):
+            d = {'nombre': a.nombre, 'mando': a.mando,
+                 'cero_rad': float(off[k]),
+                 'pos_min_deg': grados(c.pos_min[k], k),
+                 'pos_max_deg': grados(c.pos_max[k], k),
+                 'urdf_min_deg': grados(c.lim_urdf_lo[k], k),
+                 'urdf_max_deg': grados(c.lim_urdf_hi[k], k),
+                 'limitar_posicion': bool(c.limitar_pos[k]),
+                 'margen_deg': round(math.degrees(c.margen[k]), 3),
+                 'velocidad_max': float(c.v_lim_pos[k]),
+                 'velocidad_min': float(-c.v_lim_neg[k]),
+                 'aceleracion_max': float(c.a_lim[k]),
+                 'limitar_velocidad': bool(c.limitar_vel[k])}
+            if k in c.k_gpi:
+                g = list(c.k_gpi).index(k)
+                d.update({'limite_mando': float(c.limite[g]),
+                          'limite_mando_inf': float(c.limite_inf[g]),
+                          'limite_motor': float(self._limite_max(a)),
+                          'unidad_mando': ('A' if a.mando ==
+                                           'corriente_con_modelo' else
+                                           'N·m')})
+            arts.append(d)
+        return {'habilitados': bool(c.limites_on), 'articulaciones': arts}
+
+    def _info_movimiento(self) -> dict:
+        c = self.ctrl
+        tope = c.tope_velocidad()
+        return {'velocidad_movimiento': float(c.v_mov_pedida),
+                'velocidad_efectiva': float(c.velocidad_movimiento()),
+                'tope': None if not math.isfinite(tope) else float(tope),
+                'modo': c.modo_tray, 'pct_defecto': float(c.pct_defecto),
+                'duracion_defecto': float(c.duracion_defecto),
+                'duracion_minima': float(c.traj.t_min),
+                'duracion_max': float(c.duracion_max),
+                'pct_min': float(c.pct_min), 'pct_max': float(c.pct_max)}
+
+    def _info_seguridad(self) -> dict:
+        c = self.ctrl
+        seg = self.cfg.seguridad
+        return {'watchdog': bool(c.watchdog_on),
+                'watchdog_congelar': float(seg['watchdog_congelar']),
+                'watchdog_quitar': float(seg['watchdog_quitar']),
+                'alargar_por_corriente': bool(c.alargar_por_corriente),
+                'generar': bool(c.generar_trayectoria),
+                'limitar_error': bool(c.limitar_error),
+                'error_max_deg': math.degrees(c.error_max),
+                'accion_error': str(c.accion_error),
+                'limitar_pendiente': bool(c.limitar_pendiente),
+                'filtrar_saltos': bool(c.filtrar_saltos),
+                'paro_accion': str(c.paro_accion),
+                'supervisor': bool(c.supervisor.habilitado),
+                'heartbeat_timeout': float(seg['heartbeat_timeout']),
+                'plataforma': self.nombre_plataforma}
 
     def _cargar_capas(self, ajustes: str) -> cfgmod.ConfigBrazo:
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -1233,10 +1537,13 @@ class NodoControl(NodoBase):
         with self.lock:
             n = self._aplicar_ganancias(cfg)
         self._refrescar_parametros()
-        origen = (f'las guardadas ({ajustes})' if guardadas else
-                  'las de fábrica (perfil + plataforma); no se guardan '
-                  'hasta que pulses "Guardar ajustes"')
-        return True, f'{n} articulaciones con {origen}'
+        self.version_config += 1
+        origen = (f'los valores guardados ({ajustes})' if guardadas else
+                  'los de fábrica (perfil + plataforma); no se guardan '
+                  'hasta que pulses "Guardar"')
+        avisos = getattr(self, '_avisos_restaurar', [])
+        return True, (f'{n} articulaciones con {origen}'
+                      + (' | ' + '; '.join(avisos) if avisos else ''))
 
     def _aplicar_ganancias(self, cfg: cfgmod.ConfigBrazo) -> int:
         """Copia al control las ganancias y la calibración de `cfg`."""
@@ -1258,15 +1565,67 @@ class NodoControl(NodoBase):
             c.fc[g] = a.friccion_coulomb
             c.limite[g] = a.limite_mando
             n += 1
-        c.pct_defecto = float(cfg.trayectoria['velocidad_pct_defecto'])
+        c.pct_defecto = float(np.clip(cfg.trayectoria['velocidad_pct_defecto'],
+                                      c.pct_min, c.pct_max))
         c.modo_tray = str(cfg.trayectoria['modo'])
         c.duracion_defecto = float(cfg.trayectoria['duracion_defecto'])
+        c.v_mov_pedida = float(cfg.trayectoria['velocidad_movimiento'])
         c.supervisor.habilitado = bool(cfg.supervisor['habilitado'])
+        c.cfg.ganancias['predeterminada'] = str(
+            cfg.ganancias['predeterminada'])
+        self._avisos_restaurar = self._aplicar_limites(cfg)
         sh = cfg.shaper
         c.configurar_shaper(sh['tipo'], float(sh['frecuencia_hz']),
                             float(sh['amortiguamiento']),
                             float(sh['tolerancia_ei']))
         return n
+
+    def _aplicar_limites(self, cfg: cfgmod.ConfigBrazo) -> List[str]:
+        """Copia al control límites e interruptores de `cfg`.
+
+        Un límite de posición que dejaría la postura actual fuera se apaga
+        (y se avisa).
+        """
+        c = self.ctrl
+        avisos = []
+        for g, k in enumerate(c.k_gpi):
+            nom = c.nombres[k]
+            if nom in cfg.nombres:
+                c.limite_inf[g] = cfg.articulacion(nom).limite_mando_inf
+        for k, nom in enumerate(c.nombres):
+            if nom not in cfg.nombres:
+                continue
+            a = cfg.articulacion(nom)
+            c.v_lim_pos[k], c.v_lim_neg[k] = a.velocidad_max, -a.velocidad_min
+            c.a_lim[k] = a.aceleracion_max
+            c.limitar_vel[k] = a.limitar_velocidad
+            c.pos_min[k] = (c.lim_urdf_lo[k] if a.posicion_min is None
+                            else a.posicion_min)
+            c.pos_max[k] = (c.lim_urdf_hi[k] if a.posicion_max is None
+                            else a.posicion_max)
+            c.limitar_pos[k] = a.limitar_posicion
+        c.limites_on = bool(cfg.limites['habilitados'])
+        for k in range(c.n):
+            if c.limitar_pos[k] and c.limites_on:
+                try:
+                    self._verificar_dentro(k, c.pos_min[k], c.pos_max[k])
+                except ValueError as exc:
+                    c.limitar_pos[k] = False
+                    avisos.append(f'{exc}; su límite de posición queda '
+                                  f'apagado')
+        c._actualizar_limites()
+        seg = cfg.seguridad
+        c.configurar_seguridad(
+            watchdog_on=seg['watchdog'],
+            alargar_por_corriente=seg['alargar_por_corriente'],
+            limitar_error=seg['limitar_error'],
+            limitar_pendiente=seg['limitar_pendiente'],
+            filtrar_saltos=seg['filtrar_saltos'],
+            generar_trayectoria=cfg.trayectoria['generar'])
+        c.error_max = math.radians(float(seg['error_max_deg']))
+        c.accion_error = str(seg['accion_error'])
+        c.paro_accion = str(seg['paro_accion'])
+        return avisos
 
     def _filtrar_plataforma(self, datos: dict) -> dict:
         """Sólo las claves editables, con el tipo correcto."""
@@ -1373,6 +1732,181 @@ class NodoControl(NodoBase):
         return res
 
     # ==================================================================
+    # Órdenes de operación: detener, set 0, ISE, probar, analizar
+    # ==================================================================
+    def _srv_comando(self, req, res):
+        res.datos = ''
+        c = self.ctrl
+        if c is None or not self.activo:
+            res.exito, res.mensaje = False, 'El control no está activo'
+            return res
+        try:
+            datos = json.loads(req.datos or '{}')
+        except ValueError:
+            res.exito, res.mensaje = False, 'datos: JSON inválido'
+            return res
+        try:
+            if req.accion == 'detener':
+                res.exito, res.mensaje = self.detener()
+            elif req.accion == 'fijar_cero':
+                with self.lock:
+                    res.exito, res.mensaje = c.fijar_cero()
+                self.version_config += 1
+            elif req.accion == 'reiniciar_ise':
+                with self.lock:
+                    c.reiniciar_ise()
+                res.exito, res.mensaje = True, 'ISE en cero'
+            elif req.accion == 'probar':
+                res.exito, res.mensaje = self._iniciar_prueba(datos)
+            elif req.accion == 'analizar':
+                res.exito, res.mensaje, res.datos = self._analizar(datos)
+            else:
+                res.exito = False
+                res.mensaje = f'Acción desconocida: {req.accion}'
+        except (ValueError, KeyError, TypeError) as exc:
+            res.exito, res.mensaje = False, str(exc)
+        if req.accion != 'analizar':
+            (self.get_logger().info if res.exito else
+             self.get_logger().warning)(f'comando/{req.accion}: '
+                                        f'{res.mensaje}')
+        return res
+
+    def detener(self):
+        """Frena suave lo que esté en curso (movimiento o prueba)."""
+        self._prueba['parar'] = True
+        self._detenciones += 1
+        with self.lock:
+            return self.ctrl.detener()
+
+    def _analizar(self, d: dict):
+        """Robustez de una sintonía (no la aplica)."""
+        c = self.ctrl
+        if str(d.get('sintonia', 'polos')) == 'polos':
+            s = Sintonia.desde_polos([float(x) for x in d['polos']])
+        else:
+            s = Sintonia.desde_zeta(float(d['wn']), float(d['zeta']),
+                                    float(d['eps']))
+        out = {'valida': True, 'motivo': '',
+               'polos': [round(float(p), 4) for p in s.polos],
+               'wn': s.wn, 'zeta': s.zeta, 'eps': s.eps,
+               'vista_exacta': s.vista_zeta_exacta()}
+        try:
+            s.validar(c.dt_nominal)
+        except ValueError as exc:
+            out.update(valida=False, motivo=str(exc))
+            return True, str(exc), json.dumps(out, ensure_ascii=False)
+        out.update(analizar_robustez(s, c.dt_nominal))
+        art = d.get('articulacion')
+        if art in c.nombres and c.nombres.index(art) in c.k_gpi:
+            g = list(c.k_gpi).index(c.nombres.index(art))
+            kap = float(c.kappa[g])
+            out['kappa_estimado'] = kap if math.isfinite(kap) else None
+        return True, '', json.dumps(out, ensure_ascii=False)
+
+    def _iniciar_prueba(self, d: dict):
+        c = self.ctrl
+        if self._prueba['activa']:
+            return False, 'Ya hay una prueba en curso'
+        if c.estado != 'habilitado':
+            return False, f'El control está "{c.estado}"'
+        if self.autotune and not self.autotune.terminado:
+            return False, 'Autotuning en curso'
+        p = {'velocidad_pct': float(d.get('velocidad_pct') or c.pct_defecto),
+             'puntos': int(d.get('puntos') or 5),
+             'espera_s': float(d.get('espera_s') if d.get('espera_s')
+                               is not None else 5.0),
+             'amplitud_deg': float(d.get('amplitud_deg') or 20.0),
+             'semilla': int(d.get('semilla') if d.get('semilla')
+                            is not None else 1)}
+        if not 1 <= p['puntos'] <= 50:
+            raise ValueError('puntos debe estar entre 1 y 50')
+        if not 0.0 <= p['espera_s'] <= 120.0:
+            raise ValueError('espera_s debe estar entre 0 y 120 s')
+        if not 0.5 <= p['amplitud_deg'] <= 180.0:
+            raise ValueError('amplitud_deg debe estar entre 0.5 y 180°')
+        puntos = self._puntos_prueba(p)
+        self._prueba = {'activa': True, 'parar': False,
+                        'texto': f'Prueba: {len(puntos)} posiciones a '
+                                 f'{p["velocidad_pct"]:.0f} %'}
+        threading.Thread(target=self._correr_prueba, args=(p, puntos),
+                         daemon=True).start()
+        return True, (f'Prueba iniciada: {len(puntos)} posiciones, '
+                      f'{p["espera_s"]:.1f} s en cada una, '
+                      f'{p["velocidad_pct"]:.0f} %, semilla {p["semilla"]}')
+
+    def _puntos_prueba(self, p: dict) -> List[np.ndarray]:
+        """Posiciones (usuario, rad) de la prueba de seguimiento.
+
+        Cada articulación toma un valor aleatorio propio en ±amplitud
+        (misma semilla = misma secuencia, para comparar ganancias), dentro
+        de sus límites. La última posición es el cero.
+        """
+        c = self.ctrl
+        rng = np.random.default_rng(p['semilla'])
+        with self.lock:
+            off = c.offset_usuario()
+            lo = c.lo + c.margen - off + math.radians(2.0)
+            hi = c.hi - c.margen - off - math.radians(2.0)
+        amp = math.radians(p['amplitud_deg'])
+        puntos = [np.clip(rng.uniform(-amp, amp, c.n), lo, hi)
+                  for _ in range(p['puntos'])]
+        puntos.append(np.clip(np.zeros(c.n), lo, hi))
+        return puntos
+
+    def _correr_prueba(self, p: dict, puntos: List[np.ndarray]) -> None:
+        c = self.ctrl
+        pr = self._prueba
+        total = len(puntos)
+        texto_final = ''
+        try:
+            with self.lock:
+                c.reiniciar_ise()
+            for i, x in enumerate(puntos):
+                if pr['parar']:
+                    texto_final = 'Prueba detenida por el usuario'
+                    break
+                ok, msg = self._mover(x, p['velocidad_pct'],
+                                      desde_prueba=True)
+                if not ok:
+                    texto_final = f'Prueba abortada en la posición {i + 1}: {msg}'
+                    break
+                pr['texto'] = f'Prueba: posición {i + 1}/{total}, moviendo'
+                while True:
+                    time.sleep(0.05)
+                    if pr['parar'] or c.estado != 'habilitado':
+                        break
+                    with self.lock:
+                        if not c.traj.active:
+                            break
+                with self.lock:
+                    t0 = c.t_med or 0.0
+                while not pr['parar'] and c.estado == 'habilitado':
+                    with self.lock:
+                        resta = p['espera_s'] - ((c.t_med or 0.0) - t0)
+                    if resta <= 0.0:
+                        break
+                    pr['texto'] = (f'Prueba: posición {i + 1}/{total}, '
+                                   f'esperando {resta:.1f} s')
+                    time.sleep(0.05)
+                if c.estado != 'habilitado':
+                    texto_final = f'Prueba abortada: control {c.estado}'
+                    break
+                if pr['parar']:
+                    texto_final = 'Prueba detenida por el usuario'
+                    break
+            else:
+                with self.lock:
+                    ise = c.ise * GRAD2
+                texto_final = ('Prueba terminada | ISE [°²·s]: ' + ', '.join(
+                    f'{n} {v:.3g}' for n, v in zip(c.nombres, ise)))
+        except Exception as exc:  # noqa: BLE001 - nunca dejar la prueba colgada
+            texto_final = f'Prueba abortada por error: {exc}'
+        pr['texto'] = texto_final
+        pr['activa'] = False
+        with self.lock:
+            c._evento(texto_final)
+
+    # ==================================================================
     # Acciones
     # ==================================================================
     def _goal_ok(self, _goal) -> GoalResponse:
@@ -1405,6 +1939,7 @@ class NodoControl(NodoBase):
             return res
         pct = req.velocidad_pct if req.velocidad_pct > 0.0 else None
         dur = req.duracion_s if req.duracion_s > 0.0 else None
+        detenciones = self._detenciones
         ok, msg = self._mover(obj, pct, dur)
         if not ok:
             res.exito, res.mensaje = False, msg
@@ -1423,10 +1958,9 @@ class NodoControl(NodoBase):
                 terminado = ctrl.movimiento_terminado()
             if gh.is_cancel_requested:
                 with self.lock:
-                    ctrl.traj.fijar(ctrl.q_d)
-                    ctrl.objetivo = ctrl.q_d.copy()
+                    ctrl.detener()
                 gh.canceled()
-                res.exito, res.mensaje = False, 'Cancelado (se queda donde va)'
+                res.exito, res.mensaje = False, 'Cancelado (frena y se queda)'
                 return res
             if estado != 'habilitado':
                 gh.abort()
@@ -1435,6 +1969,10 @@ class NodoControl(NodoBase):
             fb.progreso = float(prog)
             fb.error_deg = [float(e) for e in err]
             gh.publish_feedback(fb)
+            if terminado and self._detenciones != detenciones:
+                gh.abort()
+                res.exito, res.mensaje = False, 'Detenido por el usuario'
+                return res
             if terminado:
                 break
             if time.monotonic() - t_inicio > 600.0:
@@ -1514,17 +2052,45 @@ class NodoControl(NodoBase):
             params.append(Parameter(f'{n}.polos',
                                     Parameter.Type.DOUBLE_ARRAY,
                                     [float(p) for p in st.polos]))
-            for campo in ('wn', 'zeta', 'eps', 'zeta_observador'):
+            for campo in ('wn', 'zeta', 'eps'):
                 params.append(Parameter(f'{n}.{campo}',
                                         Parameter.Type.DOUBLE,
                                         float(getattr(st, campo))))
             for campo, arr in (('beta', c.beta), ('alfa', c.alfa),
                                ('armadura', c.armadura),
                                ('alfa_gravedad', c.alfa_g),
-                               ('friccion_coulomb', c.fc)):
+                               ('friccion_coulomb', c.fc),
+                               ('limite_mando', c.limite),
+                               ('limite_mando_inf', c.limite_inf)):
                 params.append(Parameter(f'{n}.{campo}',
                                         Parameter.Type.DOUBLE,
                                         float(arr[g])))
+        D, B = Parameter.Type.DOUBLE, Parameter.Type.BOOL
+        for k, n in enumerate(c.nombres):
+            params += [
+                Parameter(f'{n}.velocidad_max', D, float(c.v_lim_pos[k])),
+                Parameter(f'{n}.velocidad_min', D, float(-c.v_lim_neg[k])),
+                Parameter(f'{n}.aceleracion_max', D, float(c.a_lim[k])),
+                Parameter(f'{n}.limitar_velocidad', B,
+                          bool(c.limitar_vel[k])),
+                Parameter(f'{n}.posicion_min', D, float(c.pos_min[k])),
+                Parameter(f'{n}.posicion_max', D, float(c.pos_max[k])),
+                Parameter(f'{n}.limitar_posicion', B,
+                          bool(c.limitar_pos[k]))]
+        for nombre, attr in INTERRUPTORES.items():
+            params.append(Parameter(nombre, B, bool(getattr(c, attr))))
+        params += [
+            Parameter('limites.habilitados', B, bool(c.limites_on)),
+            Parameter('trayectoria.velocidad_movimiento', D,
+                      float(c.v_mov_pedida)),
+            Parameter('sintonia.predeterminada', Parameter.Type.STRING,
+                      str(c.cfg.ganancias['predeterminada'])),
+            Parameter('seguridad.error_max_deg', D,
+                      math.degrees(c.error_max)),
+            Parameter('seguridad.accion_error', Parameter.Type.STRING,
+                      str(c.accion_error)),
+            Parameter('seguridad.paro_accion', Parameter.Type.STRING,
+                      str(c.paro_accion))]
         params += [
             Parameter('velocidad_pct_defecto', Parameter.Type.DOUBLE,
                       float(c.pct_defecto)),

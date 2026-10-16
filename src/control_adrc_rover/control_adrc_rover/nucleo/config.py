@@ -24,6 +24,18 @@ Tipos de mando (sólo para articulaciones activas):
     torque_sin_modelo     GPI con inercia constante; sale [N·m].
     posicion_directa      se publica la referencia de posición (servo).
 
+Límites (todos editables desde la interfaz, pestaña Límites):
+    corriente  limite_mando (máx, > 0) y limite_mando_inf (mín, < 0; por
+               defecto -limite_mando). Siempre activos; no pueden pasar la
+               corriente continua del motor ni el par del reductor.
+    velocidad  velocidad_max (> 0) / velocidad_min (< 0) [rad/s] y
+               aceleracion_max [rad/s²] (por defecto v_max_fisica y
+               a_max_100pct). Se apagan con limitar_velocidad: false.
+    posición   posicion_min / posicion_max [rad, URDF] (por defecto los del
+               URDF; .inf = sin límite). Se apagan con limitar_posicion:
+               false (también las paredes virtuales).
+    limites.habilitados: false apaga los de velocidad y posición de todas.
+
 Encoders (articulaciones con `medida: true`):
     incremental  leen 0 al encender: q_urdf = signo*q_raw + postura_encendido_urdf
     absoluto     ya vienen en convención URDF: q_urdf = signo*q_raw + offset_absoluto
@@ -131,10 +143,18 @@ class Articulacion:
     unidad_posicion: str
     # Modelo
     posicion_bloqueo: float
-    # Trayectoria
+    # Trayectoria y límites de movimiento
     v_max_fisica: float
     a_max_100pct: float
     jerk_max_100pct: float
+    velocidad_max: float           # [rad/s] > 0 (sentido positivo)
+    velocidad_min: float           # [rad/s] < 0 (sentido negativo)
+    aceleracion_max: float         # [rad/s^2]
+    limitar_velocidad: bool
+    posicion_min: Optional[float]  # [rad, URDF] None = la del URDF
+    posicion_max: Optional[float]
+    limitar_posicion: bool
+    limite_mando_inf: float        # [A o N·m] < 0
     # Control (GPI): por polos o por (ζ, wn, ε)
     sintonia: Sintonia
     beta: float
@@ -195,6 +215,8 @@ class ConfigBrazo:
     supervisor: Dict[str, Any]
     autotune: Dict[str, Any]
     diagnostico: Dict[str, Any]
+    ganancias: Dict[str, Any]
+    limites: Dict[str, Any]
     archivos: List[str] = field(default_factory=list)
     crudo: Dict[str, Any] = field(default_factory=dict)
 
@@ -253,12 +275,19 @@ DEFAULTS_ARTICULACION: Dict[str, Any] = {
     'v_max_fisica': 1.0,
     'a_max_100pct': 2.0,
     'jerk_max_100pct': 0.0,
+    'velocidad_max': None,         # None: v_max_fisica
+    'velocidad_min': None,         # None: -v_max_fisica
+    'aceleracion_max': None,       # None: a_max_100pct
+    'limitar_velocidad': True,
+    'posicion_min': None,          # None: límite del URDF
+    'posicion_max': None,
+    'limitar_posicion': True,
+    'limite_mando_inf': None,      # None: -limite_mando
     'sintonia': None,              # polos | zeta (None: polos)
     'polos': [],
     'wn': 10.0,
     'zeta': 1.0,
     'eps': 0.25,
-    'zeta_observador': 0.0,        # <= 0: igual a zeta
     'relacion_observador': 5.0,    # sólo si no hay `polos` (formato viejo)
     'beta': 1.0,
     'alfa': 1.0,
@@ -308,6 +337,11 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         'modo': 'velocidad',          # velocidad (%) | tiempo (s)
         'duracion_defecto': 2.0,      # [s] modo tiempo
         'duracion_max': 60.0,         # [s] tope de lo que se puede pedir
+        # Velocidad de movimiento [rad/s]: 100 % = esta velocidad para la
+        # articulación que más se mueve. 0 = automática (la menor de las
+        # velocidades máximas de las articulaciones activas).
+        'velocidad_movimiento': 0.0,
+        'generar': True,              # false = escalón (sin trayectoria)
     },
     'seguridad': {
         'watchdog_congelar': 0.02,
@@ -318,6 +352,12 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         'error_max_deg': 30.0,
         'accion_error': 'sostener',
         'gracia_aborto': 1.5,
+        # Interruptores de las protecciones (pestaña Límites > Seguridad)
+        'watchdog': True,               # vigilar que llegue la medición
+        'alargar_por_corriente': True,  # alargar trayectorias que saturarían
+        'limitar_error': True,          # error de seguimiento máximo
+        'limitar_pendiente': True,      # pendiente máxima del mando
+        'filtrar_saltos': True,         # rechazar saltos del encoder
     },
     'shaper': {
         'tipo': 'ninguno',
@@ -350,6 +390,13 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         'margen_wn': 0.35,
         'amplitud_wn_deg': 2.0,
         'posturas': {},
+        'ajustar_ancho_banda': False,  # true: también sube wn (etapa 3)
+    },
+    'ganancias': {
+        'predeterminada': 'polos',    # polos | zeta (vista de Inicio)
+    },
+    'limites': {
+        'habilitados': True,          # false: sin límites de vel. y posición
     },
     'diagnostico': {
         'publicar': True,
@@ -397,6 +444,11 @@ def sintonia_desde(datos: dict, ctx: str = '') -> Sintonia:
     formato viejo); sintonia: "zeta" -> wn, zeta, eps, zeta_observador.
     """
     modo = datos.get('sintonia') or 'polos'
+    zo = datos.get('zeta_observador')
+    if zo not in (None, 0, 0.0) and modo == 'zeta' and \
+            abs(float(zo) - float(datos.get('zeta', 0.0))) > 1e-9:
+        raise ErrorConfig(f'{ctx}: "zeta_observador" ya no existe (el '
+                          f'observador usa el mismo ζ); bórralo del YAML')
     if modo not in MODOS_SINTONIA:
         raise ErrorConfig(f'{ctx}: sintonia="{modo}" no válida; usa '
                           f'{list(MODOS_SINTONIA)}')
@@ -410,10 +462,7 @@ def sintonia_desde(datos: dict, ctx: str = '') -> Sintonia:
         else:
             s = Sintonia(modo='zeta', wn=_num(datos['wn'], 'wn', ctx),
                          zeta=_num(datos['zeta'], 'zeta', ctx),
-                         eps=_num(datos['eps'], 'eps', ctx),
-                         zeta_observador=_num(
-                             datos.get('zeta_observador') or 0.0,
-                             'zeta_observador', ctx))
+                         eps=_num(datos['eps'], 'eps', ctx))
         s.validar()
     except ValueError as exc:
         raise ErrorConfig(f'{ctx}: {exc}') from None
@@ -526,6 +575,32 @@ def _construir_articulacion(nom: str, idx: int, d: dict,
     fc = i0 if fc is None else _num(fc, 'friccion_coulomb', ctx)
 
     sintonia = sintonia_desde(d, ctx)
+    lim_sup = _num(d['limite_mando'], 'limite_mando', ctx)
+    lim_inf = (-lim_sup if d.get('limite_mando_inf') is None else
+               _num(d['limite_mando_inf'], 'limite_mando_inf', ctx))
+    if mando == 'corriente_con_modelo':
+        i_cont = motores[motor].get('corriente_continua')
+        par_cont = motores[motor].get('par_continuo_salida')
+        if i_cont is not None and -lim_inf > float(i_cont) + 1e-9:
+            raise ErrorConfig(f'{ctx}: limite_mando_inf={lim_inf} A supera la '
+                              f'corriente continua del motor '
+                              f'({float(i_cont)} A)')
+        if par_cont is not None and -lim_inf * k_tau > float(par_cont) + 1e-6:
+            raise ErrorConfig(f'{ctx}: limite_mando_inf={lim_inf} A supera el '
+                              f'par continuo de la salida (mínimo '
+                              f'{-float(par_cont) / k_tau:.2f} A)')
+    v_fis = _num(d['v_max_fisica'], 'v_max_fisica', ctx)
+    v_max = v_fis if d.get('velocidad_max') is None else _num(
+        d['velocidad_max'], 'velocidad_max', ctx)
+    v_min = -v_fis if d.get('velocidad_min') is None else _num(
+        d['velocidad_min'], 'velocidad_min', ctx)
+    a_fis = _num(d['a_max_100pct'], 'a_max_100pct', ctx)
+    a_max = a_fis if d.get('aceleracion_max') is None else _num(
+        d['aceleracion_max'], 'aceleracion_max', ctx)
+    p_min = None if d.get('posicion_min') is None else _num(
+        d['posicion_min'], 'posicion_min', ctx)
+    p_max = None if d.get('posicion_max') is None else _num(
+        d['posicion_max'], 'posicion_max', ctx)
 
     signo = _num(d['signo'], 'signo', ctx)
     if signo not in (1.0, -1.0):
@@ -538,7 +613,7 @@ def _construir_articulacion(nom: str, idx: int, d: dict,
         nombre=nom, indice=idx, estado=estado, mando=mando,
         medida=bool(d['medida']), motor=motor, k_tau=k_tau,
         armadura_nominal=armadura_nom,
-        limite_mando=_num(d['limite_mando'], 'limite_mando', ctx),
+        limite_mando=lim_sup, limite_mando_inf=lim_inf,
         corriente_vacio=i0,
         ancho_friccion=_num(d['ancho_friccion'], 'ancho_friccion', ctx),
         pendiente_max=_num(d['pendiente_max'], 'pendiente_max', ctx),
@@ -554,9 +629,12 @@ def _construir_articulacion(nom: str, idx: int, d: dict,
         nombre_en_mando=str(d['nombre_en_mando'] or nom),
         unidad_posicion=unidad,
         posicion_bloqueo=_num(d['posicion_bloqueo'], 'posicion_bloqueo', ctx),
-        v_max_fisica=_num(d['v_max_fisica'], 'v_max_fisica', ctx),
-        a_max_100pct=_num(d['a_max_100pct'], 'a_max_100pct', ctx),
+        v_max_fisica=v_fis, a_max_100pct=a_fis,
         jerk_max_100pct=_num(d['jerk_max_100pct'], 'jerk_max_100pct', ctx),
+        velocidad_max=v_max, velocidad_min=v_min, aceleracion_max=a_max,
+        limitar_velocidad=bool(d['limitar_velocidad']),
+        posicion_min=p_min, posicion_max=p_max,
+        limitar_posicion=bool(d['limitar_posicion']),
         sintonia=sintonia, beta=_num(d['beta'], 'beta', ctx),
         alfa=_num(d['alfa'], 'alfa', ctx), armadura=armadura,
         friccion_coulomb=fc,
@@ -577,6 +655,18 @@ def validar(cfg: ConfigBrazo) -> None:
         ctx = f'articulaciones.{a.nombre}'
         if a.limite_mando <= 0.0:
             raise ErrorConfig(f'{ctx}: limite_mando debe ser > 0')
+        if a.limite_mando_inf >= 0.0:
+            raise ErrorConfig(f'{ctx}: limite_mando_inf debe ser < 0 (el '
+                              f'mínimo de la corriente, p. ej. -2.5)')
+        if a.movible and not (a.velocidad_max > 0.0 > a.velocidad_min):
+            raise ErrorConfig(f'{ctx}: debe cumplirse velocidad_min < 0 < '
+                              f'velocidad_max')
+        if a.movible and a.aceleracion_max <= 0.0:
+            raise ErrorConfig(f'{ctx}: aceleracion_max debe ser > 0')
+        if (a.posicion_min is not None and a.posicion_max is not None
+                and not a.posicion_min < a.posicion_max):
+            raise ErrorConfig(f'{ctx}: posicion_min debe ser menor que '
+                              f'posicion_max')
         if not 0.05 <= a.beta <= 1.5:
             raise ErrorConfig(f'{ctx}: beta={a.beta} fuera de [0.05, 1.5]')
         if not 0.05 <= a.alfa <= 20.0:
@@ -608,6 +698,11 @@ def validar(cfg: ConfigBrazo) -> None:
     _elegir(cfg.lazo['referencia_objetivos'], REFERENCIAS,
             'referencia_objetivos', 'lazo')
     _elegir(cfg.trayectoria['modo'], MODOS_TRAYECTORIA, 'modo', 'trayectoria')
+    _elegir(cfg.ganancias['predeterminada'], MODOS_SINTONIA, 'predeterminada',
+            'ganancias')
+    if float(cfg.trayectoria['velocidad_movimiento']) < 0.0:
+        raise ErrorConfig('trayectoria.velocidad_movimiento debe ser >= 0 '
+                          '(0 = automática)')
     dd = float(cfg.trayectoria['duracion_defecto'])
     dmax = float(cfg.trayectoria['duracion_max'])
     if not 0.0 < dd <= dmax:

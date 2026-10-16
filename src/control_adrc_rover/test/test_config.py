@@ -65,9 +65,13 @@ def test_limite_por_encima_de_corriente_continua(cargar):
 
 
 def test_polo_demasiado_rapido(cargar):
-    with pytest.raises(C.ErrorConfig, match=r'\|λ\|·dt'):
-        cargar('sim', extra={'por_defecto': {'polos': [10.0, 10.0, 150.0,
-                                                       150.0]}})
+    # |λ|·dt = 0.75: se permite (sólo es una recomendación)
+    cargar('sim', extra={'por_defecto': {'polos': [10.0, 10.0, 150.0,
+                                                   150.0]}})
+    # |λ|·dt = 2: inestable incluso con el modelo perfecto -> se rechaza
+    with pytest.raises(C.ErrorConfig, match='inestable'):
+        cargar('sim', extra={'por_defecto': {'polos': [10.0, 10.0, 400.0,
+                                                       400.0]}})
 
 
 def test_polos_desde_wn():
@@ -92,7 +96,9 @@ def test_sintonia_zeta_por_articulacion(cargar):
 
 
 @pytest.mark.parametrize('malo', [{'sintonia': 'lqr'},
-                                  {'sintonia': 'zeta', 'eps': 2.0},
+                                  {'sintonia': 'zeta', 'eps': 0.0},
+                                  {'sintonia': 'zeta', 'zeta': 0.8,
+                                   'zeta_observador': 1.2},
                                   {'sintonia': 'zeta', 'zeta': 0.0}])
 def test_sintonia_invalida(cargar, malo):
     with pytest.raises(C.ErrorConfig):
@@ -111,3 +117,23 @@ def test_sin_activas_se_rechaza(cargar):
         cargar('sim', estados={n: 'ausente' for n in
                                ['Joint_1', 'Joint_2', 'Joint_3', 'Joint_4',
                                 'Joint_5']})
+
+
+def test_limites_por_defecto_salen_de_v_max_fisica(cargar):
+    a = cargar('sim').articulacion('Joint_2')
+    assert a.velocidad_max == pytest.approx(3.67)
+    assert a.velocidad_min == pytest.approx(-3.67)
+    assert a.aceleracion_max == pytest.approx(3.0)
+    assert a.limite_mando_inf == pytest.approx(-a.limite_mando)
+    assert a.posicion_min is None and a.limitar_posicion
+
+
+@pytest.mark.parametrize('malo, texto', [
+    ({'limite_mando_inf': 1.0}, 'limite_mando_inf'),
+    ({'limite_mando_inf': -9.0}, 'par continuo'),
+    ({'velocidad_min': 0.5}, 'velocidad_min'),
+    ({'posicion_min': 1.0, 'posicion_max': 0.5}, 'posicion_min'),
+])
+def test_limites_invalidos(cargar, malo, texto):
+    with pytest.raises(C.ErrorConfig, match=texto):
+        cargar('sim', extra={'articulaciones': {'Joint_2': malo}})

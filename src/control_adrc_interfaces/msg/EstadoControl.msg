@@ -27,7 +27,11 @@ float64[] posicion_deg       # medida (coordenadas del usuario)
 float64[] referencia_deg     # trayectoria deseada
 float64[] error_deg
 float64[] mando_valor        # A, N·m o posición enviada
-float64[] limite_mando
+float64[] limite_mando       # máximo del mando (> 0)
+float64[] limite_mando_inf   # mínimo del mando (< 0)
+float64[] pos_min_deg        # límite de posición efectivo (coord. del usuario; NaN = sin límite)
+float64[] pos_max_deg
+float64[] ise                # ∫ e² dt desde el último reinicio [°² s]
 float64[] phi_hat            # perturbación estimada [rad/s^2]
 float64[] kappa              # M_ctrl/M_real estimado (NaN = sin datos)
 float64[] wn                 # ancho de banda de referencia [rad/s]
@@ -37,7 +41,6 @@ string[] sintonia            # polos | zeta ("" si no usa GPI)
 float64[] wn_sintonia        # vista (ζ, wn, ε): wn del par lento [rad/s]
 float64[] zeta               # amortiguamiento del par lento
 float64[] eps                # wn / w_observador
-float64[] zeta_observador    # 0 = igual a zeta
 float64[] beta
 float64[] alfa
 float64[] armadura
@@ -50,9 +53,17 @@ bool[] saturado              # en este instante
 float64 velocidad_pct_defecto
 string modo_trayectoria      # velocidad | tiempo
 float64 duracion_defecto     # [s] modo tiempo
+float64 velocidad_movimiento # [rad/s] que corresponde al 100 %
+string sintonia_predeterminada  # polos | zeta (vista de Inicio)
 bool supervisor_habilitado
 string shaper_tipo
 float64 shaper_frecuencia_hz
 float64 shaper_amortiguamiento
+
+bool prueba_activa           # secuencia de prueba ("Probar") en curso
+string prueba_texto          # avance o resultado de la prueba
+uint32 version_config        # cambia cada vez que cambia la configuración
+                             # (límites, seguridad, cero...): releerla con
+                             # el servicio ~/configuracion (accion "leer")
 
 string[] eventos             # últimos eventos (supervisor, fallas, etc.)

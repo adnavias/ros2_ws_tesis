@@ -222,3 +222,107 @@ def test_modo_tiempo_mueve_todas_a_la_vez(cargar):
     ok, _ = ctrl.mover(np.radians([10.0, 5.0, -5.0, 5.0, np.nan]),
                        duracion=2.0)
     assert ok and ctrl.traj.duration == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------
+# Velocidad de movimiento, límites, detener, cero, ISE y seguridad
+# ---------------------------------------------------------------------
+def _listo(cargar, **extra):
+    from control_adrc_rover.nucleo.planta import simular
+    cfg = cargar('sim', extra=extra or None)
+    ctrl, planta = _armar(cfg, viscosa=np.array([1.0, 1.5, 1.0, 1.0]))
+    simular(ctrl, planta, 0.2, [])
+    assert ctrl.estado == 'habilitado'
+    return ctrl, planta
+
+
+def test_100_pct_es_la_velocidad_de_movimiento(cargar):
+    from control_adrc_rover.nucleo.trayectoria import PEAK_VEL_FACTOR
+    ctrl, _ = _listo(cargar, trayectoria={'velocidad_movimiento': 0.5},
+                     por_defecto={'aceleracion_max': 100.0},
+                     lazo={'margen_corriente_trayectoria': 0.9})
+    assert ctrl.velocidad_movimiento() == pytest.approx(0.5)
+    ctrl.alargar_por_corriente = False
+    obj = np.radians([40.0, 10.0, 0.0, 0.0, np.nan])
+    ok, msg, tr = ctrl.planear(obj, pct=50.0)
+    # la que más se mueve (40°) va a 0.25 rad/s de pico
+    assert ok and tr.duration == pytest.approx(
+        PEAK_VEL_FACTOR * math.radians(40.0) / 0.25, rel=1e-3)
+    assert '0.25 rad/s' in msg
+
+
+def test_velocidad_de_movimiento_no_pasa_la_menor_maxima(cargar):
+    ctrl, _ = _listo(cargar, trayectoria={'velocidad_movimiento': 5.0})
+    assert ctrl.tope_velocidad() == pytest.approx(1.23)     # J1 y J4
+    assert ctrl.velocidad_movimiento() == pytest.approx(1.23)
+    ctrl.fijar_limites_globales(False)                      # sin límites
+    assert ctrl.velocidad_movimiento() == pytest.approx(5.0)
+
+
+def test_limite_de_posicion_recorta_y_se_apaga(cargar):
+    ctrl, _ = _listo(cargar)
+    k = 2
+    ctrl.fijar_limite_posicion('Joint_3', -math.radians(20.0),
+                               math.radians(20.0), True)
+    obj = np.full(5, np.nan)
+    obj[k] = math.radians(60.0)
+    ok, msg, tr = ctrl.planear(obj, pct=50.0)
+    assert ok and 'fuera de rango' in msg
+    assert tr.q_final[k] < math.radians(20.0)
+    ctrl.fijar_limite_posicion('Joint_3', -math.radians(20.0),
+                               math.radians(20.0), False)
+    ok, msg, tr = ctrl.planear(obj, pct=50.0)
+    assert tr.q_final[k] == pytest.approx(math.radians(60.0))
+    with pytest.raises(ValueError, match='fuera'):
+        ctrl.fijar_limite_posicion('Joint_3', math.radians(10.0),
+                                   math.radians(20.0), True)
+
+
+def test_detener_frena_suave_y_se_queda(cargar):
+    from control_adrc_rover.nucleo.planta import simular
+    ctrl, planta = _listo(cargar)
+    obj = np.radians([60.0, 0.0, 0.0, 0.0, np.nan])
+    simular(ctrl, planta, 1.0, [(0.0, obj, 60.0)], t0=ctrl.t_med + 0.005)
+    v = ctrl.traj.estado_en(ctrl.t_med)[1][0]
+    assert ctrl.traj.active and abs(v) > 0.1
+    ok, msg = ctrl.detener()
+    assert ok and 'frena' in msg
+    q_para = ctrl.objetivo[0]
+    assert q_para < ctrl.q[0] + math.radians(60.0)
+    r = simular(ctrl, planta, 3.0, [], t0=ctrl.t_med + 0.005)
+    vel = np.diff(r['q_d'][:, 0])
+    assert np.all(vel >= -1e-6)                   # no se regresa
+    assert not ctrl.traj.active
+    assert ctrl.q_d[0] == pytest.approx(q_para)
+
+
+def test_set_cero_y_ise(cargar):
+    from control_adrc_rover.nucleo.planta import simular
+    ctrl, planta = _listo(cargar)
+    obj = np.radians([10.0, 0.0, 0.0, 0.0, np.nan])
+    simular(ctrl, planta, 3.0, [(0.0, obj, 80.0)], t0=ctrl.t_med + 0.005)
+    assert np.all(ctrl.ise[:4] > 0.0)
+    ctrl.reiniciar_ise()
+    assert np.all(ctrl.ise == 0.0)
+    ok, _ = ctrl.fijar_cero()
+    assert ok
+    assert np.allclose(ctrl.a_usuario(ctrl.q), 0.0)
+    assert np.allclose(ctrl.diagnostico().q, 0.0)
+
+
+def test_escalon_sin_generador_y_limite_de_corriente_asimetrico(cargar):
+    ctrl, _ = _listo(cargar)
+    ctrl.configurar_seguridad(generar_trayectoria=False)
+    ok, msg, tr = ctrl.planear(np.radians([5.0, 0, 0, 0, np.nan]))
+    assert ok and 'ESCALÓN' in msg and not tr.active
+    ctrl.fijar('Joint_1', 'limite_mando_inf', -0.5)
+    cmd = ctrl._ley(ctrl.q, np.zeros(5), 0.005, False)
+    assert cmd.min() >= -6.85 - 1e-9
+    assert ctrl.limite_inf[0] == -0.5
+
+
+def test_watchdog_apagado_no_quita_corriente(cargar):
+    ctrl, _ = _listo(cargar)
+    ctrl.configurar_seguridad(watchdog_on=False)
+    assert ctrl.paso_sin_medicion(5.0) is None
+    assert ctrl.estado == 'habilitado' and ctrl.watchdog == 'apagado'

@@ -79,6 +79,22 @@ Además hay una **interfaz web** opcional que corre en paralelo. El control func
 
 Hallazgo importante (sección 13.3): el rango de k = M_modelo/M_real en el que el lazo es estable no es sólo k < 2. Con la medición retrasada 1–2 muestras es aproximadamente **0.15 < k < 3**, y **bien amortiguado sólo para 0.7 ≲ k ≲ 1.3**. Un modelo que subestima la inercia también oscila, y bajar wn no lo corrige.
 
+### 2.1 Versión 3: interfaz en pestañas, límites y seguridad
+
+| Antes | Ahora |
+|---|---|
+| Una sola página con todas las tarjetas | 5 pestañas: Inicio, Gráficas, Ganancias, Límites, Configuración (sec. 9) |
+| "Copiar actual" | **Set 0**: la postura actual pasa a ser el cero (servicio `~/comando`, `fijar_cero`) |
+| "Detener" cancelaba sólo la acción de la página | **Detener** frena suave cualquier movimiento (también la prueba) y se queda donde para |
+| 100 % = 0.5 · `v_max_fisica` de cada articulación (dependía de la articulación y de la distancia) | 100 % = `trayectoria.velocidad_movimiento` [rad/s] para la que más se mueve; tope = la menor velocidad máxima (sec. 8.5) |
+| Límite de corriente simétrico | `limite_mando` (máx) y `limite_mando_inf` (mín) por articulación |
+| Límites de posición = URDF, siempre | `posicion_min/max` y `velocidad_min/max`, `aceleracion_max` por articulación, con interruptores por articulación y uno general (`limites.habilitados`) |
+| Protecciones fijas | Interruptores: generación de trayectoria (apagada = escalón), alargar por corriente, error máximo, supervisor, watchdog, filtro de saltos, pendiente del mando |
+| ζ<sub>obs</sub> (zeta del observador) | Eliminado: el observador usa el mismo ζ |
+| ζ, ε y \|λ\|·dt con rangos obligatorios | Sólo se rechaza lo imposible; lo demás son **recomendaciones** con el rango de κ estable/bien amortiguado (sec. 13.1) |
+| El autotuning también subía ω<sub>n</sub> | Sólo calibra el modelo (α, armadura, fricción, α<sub>g</sub>) y β; las ganancias las eliges tú (`autotune.ajustar_ancho_banda: true` para la etapa vieja) |
+| — | **Probar**: secuencia de seguimiento repetible (semilla) e **ISE** por articulación |
+
 ## 3. Conceptos mínimos de ROS 2
 
 - **Nodo**: un programa. Aquí: `adrc_simple` (control), `actuador_sim` (sólo simulación), `control_gui` (interfaz web).
@@ -281,9 +297,9 @@ ros2 topic pub --once /target_joint_states sensor_msgs/msg/JointState "{name: ['
 Hay dos modos de generar la trayectoria (en la interfaz, pestañas "Por velocidad" y "Por tiempo" de la tarjeta Mover; ambos sirven para "Mover sólo ésta" y "Mover todas"):
 
 - **Por velocidad (%)**: la duración sale de la distancia y del %; un movimiento corto tarda poco y uno largo, más.
-- **Por tiempo (s)**: todas las articulaciones tardan lo que pidas (5 s, 1 s, 0.5 s...), sin importar la distancia. Si es muy poco para la velocidad/aceleración máxima física (`v_max_fisica`, 200 %) o para la corriente, se alarga y el mensaje lo dice ("pediste 0.50 s, pero ... pide al menos 1.84 s"). Rango: `duracion_minima` (0.5 s) a `duracion_max` (60 s).
+- **Por tiempo (s)**: todas las articulaciones tardan lo que pidas (5 s, 1 s, 0.5 s...), sin importar la distancia. Si es muy poco para la velocidad máxima de alguna articulación (según el sentido), su aceleración máxima o la corriente, se alarga y el mensaje lo dice ("pediste 0.50 s, pero ... pide al menos 1.84 s"). Rango: `duracion_minima` (0.5 s) a `duracion_max` (60 s).
 
-El modo **predeterminado** (`trayectoria.modo`, `velocidad_pct_defecto`, `duracion_defecto`) es el que usan los tópicos y la acción cuando no dicen nada; en los tópicos el valor extra (`[ángulos..., x]` o `velocity[0]`) es % en modo velocidad y segundos en modo tiempo. La acción MoverA tiene `velocidad_pct` y `duracion_s` (si das `duracion_s > 0` gana). Se cambia en la interfaz ("Predeterminado", dentro de Mover) o con `ros2 param set /adrc_simple trayectoria.modo tiempo` y `trayectoria.duracion_defecto 2.0`; "Guardar ajustes" lo guarda.
+El modo **predeterminado** (`trayectoria.modo`, `velocidad_pct_defecto`, `duracion_defecto`) es el que usan los tópicos y la acción cuando no dicen nada; en los tópicos el valor extra (`[ángulos..., x]` o `velocity[0]`) es % en modo velocidad y segundos en modo tiempo. La acción MoverA tiene `velocidad_pct` y `duracion_s` (si das `duracion_s > 0` gana). Se cambia en la interfaz (pestaña Límites › "Velocidad de movimiento y movimiento predeterminado") o con `ros2 param set /adrc_simple trayectoria.modo tiempo` y `trayectoria.duracion_defecto 2.0`; "Guardar" lo guarda.
 
 ```yaml
 trayectoria:
@@ -291,19 +307,22 @@ trayectoria:
   velocidad_pct_defecto: 50.0
   duracion_defecto: 2.0      # [s]
   duracion_max: 60.0         # [s]
+  velocidad_movimiento: 0.0  # [rad/s] del 100 %; 0 = automática
 ```
 
 Modo velocidad:
 
-- Rango 1 % a 200 %; 100 % = la mitad de la velocidad física (`factor_100pct: 0.5`).
-- La duración se calcula sola y todas las articulaciones llegan a la vez.
+- Rango 1 % a 100 %. **100 % = `velocidad_movimiento`** [rad/s] para la articulación que más se mueve; las demás se ajustan para llegar a la vez. 50 % es siempre la mitad: con `velocidad_movimiento` = 1.0 rad/s y 50 %, la que más se mueve llega a 0.5 rad/s de pico (no depende de cuál articulación sea).
+- `velocidad_movimiento` no puede pasar la menor de las velocidades máximas (`velocidad_max`/`velocidad_min`) de las articulaciones activas con el límite encendido; con 0 se usa justo esa. Con los límites de velocidad apagados puede valer lo que quieras.
+- La aceleración se limita con `aceleracion_max` · (%/100)² (el movimiento se escala en el tiempo); en movimientos cortos manda la aceleración y el pico de velocidad queda por debajo.
+- En el robot real `plataformas/real.yaml` usa `velocidad_movimiento: 0.6` (50 % ≈ lo que antes daba 50 % en J1).
 - Si la trayectoria pediría más corriente de la permitida (con la cota ALTA del modelo), se alarga: "alargada para no exceder la corriente".
 - Si sostener alguna postura del camino ya excede el límite, el objetivo se rechaza.
 - Cambiar la velocidad por defecto en vivo: `ros2 param set /adrc_simple velocidad_pct_defecto 30.0`.
 
 ### 8.6 Límites articulares
 
-Los objetivos fuera de los límites del URDF (menos `margen_limite`) se recortan (o se rechazan con `objetivo_fuera_de_rango: rechazar`). Cerca de los límites actúa una pared virtual suave.
+Los objetivos fuera de los límites de posición (menos `margen_limite`) se recortan (o se rechazan con `objetivo_fuera_de_rango: rechazar`). Cerca de los límites actúa una pared virtual suave. Los límites son `posicion_min/max` [rad, URDF] de cada articulación (por defecto los del URDF; `.inf` = sin límite) y se apagan con `limitar_posicion: false` o con el interruptor general `limites.habilitados: false`. No se deja encender un rango que deje fuera la postura actual (la pared daría un tirón).
 
 ## 9. La interfaz web
 
@@ -315,15 +334,13 @@ Los objetivos fuera de los límites del URDF (menos `margen_limite`) se recortan
 
 ### 9.2 Qué tiene
 
-- **PARO** grande, siempre visible (también con la tecla Espacio). Queda trabado hasta "Liberar paro"; después hay que "Habilitar".
-- Estado: habilitado/deshabilitado/paro/falla, watchdog, saturación, modo calibración y el motivo de la última falla.
-- Gráficas en vivo de la articulación elegida: posición real vs. trayectoria deseada, error y mando con sus límites.
-- Mover: objetivo en grados por articulación, % de velocidad, "Mover sólo ésta", ir a cero, detener.
-- Perfil y articulaciones: elegir brazo y poner cada articulación activa/bloqueada/ausente (reinicia el control y fija el cero).
-- Ganancias, en tres pestañas: "Por polos λ", "Por ζ, ω<sub>n</sub>, ε" y "Calibración y límites". La columna "en uso" dice con qué modo se controla cada articulación; "Aplicar" en la pestaña de polos o de ζ la pone en ese modo, y en la de calibración aplica β, α, armadura, α_g, fricción y límite por articulación, con kappa estimado, sobreimpulso y saturaciones. Cada cambio lo valida el control; si no es válido aparece el motivo.
-- Conformador: tipo, frecuencia y amortiguamiento; botón "Estimar modo".
-- Autotuning: articulaciones, aplicar/guardar, progreso y resultados.
-- Guardar configuración al YAML y lista de eventos.
+Siempre visible arriba: **PARO** (también con la tecla Espacio; queda trabado hasta "Liberar paro" y después hay que "Habilitar"), Habilitar/Deshabilitar y el estado (habilitado/paro/falla, watchdog, saturación, límites ON/OFF, modo calibración). Debajo, 5 pestañas (la página recuerda la última; también se abren con `#inicio`, `#graficas`, ... en la dirección):
+
+- **Inicio**: gráficas en vivo de la articulación elegida (posición real y deseada con sus límites de posición — o ±180° si no tiene —, error, y corriente con sus límites mín/máx); **Mover** (por velocidad o por tiempo, "Mover sólo ésta", "Mover todas", "Ir a cero", **Set 0** y **Detener** arriba a la derecha); **Ganancias** en la forma predeterminada (polos o ζ, ω<sub>n</sub>, ε) con "Aplicar" por articulación y "Guardar ganancias"; **Resumen** numérico (posición, error, corriente de todas; en rojo si satura).
+- **Gráficas**: una fila por articulación y columnas trayectoria real vs. deseada, corriente, error y (con **ISE** marcado) ∫e² dt. "Límites" muestra los rangos completos con sus límites; sin marcar, cada gráfica se ajusta a los datos (zoom). **Probar** corre una secuencia de seguimiento: cada articulación va a un valor aleatorio propio dentro de ±amplitud y de sus límites, todas llegan a la vez, esperan (5 s por defecto) y siguen; al final regresan a cero. Con la misma semilla la secuencia es idéntica, así se compara el ISE entre ganancias. El ISE se pone en cero al empezar y el resultado queda en el mensaje de la prueba y en los eventos. Detener también para la prueba.
+- **Ganancias**: la forma predeterminada (la que se ve en Inicio); arriba la tabla por ζ, ω<sub>n</sub>, ε y abajo por polos, cada una con su "Aplicar", su equivalente y su análisis; **Recomendaciones** de la articulación que estés editando (rango de κ estable y bien amortiguado con 1 y 2 muestras de retardo, κ estimado, avisos); Guardar / Volver a las guardadas / Valores de fábrica; **Modelo y calibración** (β, α, armadura, α<sub>g</sub>, fricción, κ, sobreimpulso, saturaciones); **Autotuning del modelo**.
+- **Límites** (secciones plegables): interruptor general de límites de velocidad y posición; corriente mín/máx (siempre activa, con el tope del motor); velocidad mín/máx y aceleración por articulación con interruptor; posición mín/máx en grados del cero actual con interruptor y botón "URDF"; **velocidad de movimiento** [rad/s] y movimiento predeterminado; **Seguridad**: generación de trayectoria, ajuste por corriente, error máximo (valor y acción), supervisor, watchdog, filtro de saltos, pendiente del mando, acción del PARO y modo calibración, cada uno con lo que hace encendido y apagado.
+- **Configuración**: perfil y articulaciones (activa/bloqueada/ausente, "Guardar como arranque"), conformador, configuración de la plataforma (tópicos, signos, encoders, nombres) y eventos.
 
 ### 9.3 Modo calibración y heartbeat
 
@@ -359,7 +376,7 @@ Prefijo `~` = `/adrc_simple/`.
 | `/brazo/paro_emergencia/estado` | std_msgs/Bool (latched) | paro activo |
 | `~/error_deg/<J>`, `~/state`, `~/reference` | Float64, JointState | diagnóstico heredado |
 
-**Servicios**: `~/habilitar` (std_srvs/SetBool), `~/paro_emergencia` y `~/liberar_paro` (std_srvs/Trigger), `~/modo_calibracion` (SetBool), `~/cargar_perfil` (CargarPerfil), `~/guardar_configuracion` (GuardarConfiguracion), `~/estimar_modo` (Trigger).
+**Servicios**: `~/habilitar` (std_srvs/SetBool), `~/paro_emergencia` y `~/liberar_paro` (std_srvs/Trigger), `~/modo_calibracion` (SetBool), `~/cargar_perfil` (CargarPerfil), `~/guardar_configuracion` (GuardarConfiguracion), `~/estimar_modo` (Trigger), `~/configuracion` (Configuracion: leer, restaurar, guardar plataforma) y `~/comando` (Comando: `detener`, `fijar_cero`, `reiniciar_ise`, `probar`, `analizar`).
 
 **Acciones**: `~/mover_a` (MoverA), `~/autotune` (Autotune).
 
@@ -368,15 +385,23 @@ Prefijo `~` = `/adrc_simple/`.
 | Parámetro | Rango | Significado |
 |---|---|---|
 | `<J>.sintonia` | polos, zeta | cómo se eligen las ganancias (sec. 13.1) |
-| `<J>.polos` | 4 valores > 0, \|λ\|·dt < 0.5, mínimo ≥ 0.5 | polos del GPI [rad/s]; al cambiarlo pasa a modo polos |
-| `<J>.wn`, `<J>.zeta`, `<J>.eps`, `<J>.zeta_observador` | wn > 0.5; ζ 0.2–5; 0 < ε ≤ 1; ζo 0 (= ζ) o 0.2–5 | al cambiar cualquiera pasa a modo zeta; los que no cambies se toman del equivalente actual |
+| `<J>.polos` | 4 valores > 0 (y lazo estable con modelo perfecto) | polos del GPI [rad/s]; al cambiarlo pasa a modo polos |
+| `<J>.wn`, `<J>.zeta`, `<J>.eps` | > 0 (lo demás son recomendaciones) | al cambiar cualquiera pasa a modo zeta; los que no cambies se toman del equivalente actual |
+| `sintonia.predeterminada` | polos, zeta | forma que se ve y edita en Inicio |
 | `<J>.beta` | 0.05–1.5 (avisa si < 0.6) | margen de inercia |
 | `<J>.alfa` | 0.05–20 | escala de inercia de eslabones |
 | `<J>.armadura` | 0–20 | inercia de rotores [kg·m²] |
 | `<J>.alfa_gravedad` | 0–3 | escala de gravedad |
 | `<J>.friccion_coulomb` | 0–5 | compensación [A] |
-| `<J>.limite_mando` | ≤ corriente continua y ≤ par continuo/K_tau | límite [A] |
-| `velocidad_pct_defecto` | 1–200 | % por defecto |
+| `<J>.limite_mando`, `<J>.limite_mando_inf` | máx > 0, mín < 0; \|valor\| ≤ corriente continua y ≤ par continuo/K_tau | límites de corriente [A] |
+| `<J>.velocidad_max`, `<J>.velocidad_min`, `<J>.aceleracion_max`, `<J>.limitar_velocidad` | máx > 0, mín < 0, acel > 0, bool | límites de velocidad [rad/s] y aceleración [rad/s²] |
+| `<J>.posicion_min`, `<J>.posicion_max`, `<J>.limitar_posicion` | rad URDF (±inf o NaN = sin límite), bool | límites de posición; no se acepta si la postura actual queda fuera |
+| `limites.habilitados` | bool | apaga/enciende todos los de velocidad y posición |
+| `velocidad_pct_defecto` | 1–100 | % por defecto |
+| `trayectoria.velocidad_movimiento` | ≥ 0 rad/s | velocidad del 100 % (0 = automática) |
+| `trayectoria.generar` | bool | false = escalón (sin trayectoria) |
+| `seguridad.watchdog`, `seguridad.alargar_por_corriente`, `seguridad.limitar_error`, `seguridad.limitar_pendiente`, `seguridad.filtrar_saltos` | bool | interruptores de las protecciones |
+| `seguridad.error_max_deg`, `seguridad.accion_error`, `seguridad.paro_accion` | > 0; sostener \| sin_corriente; sin_corriente \| congelar | error máximo y acciones |
 | `shaper.tipo`, `shaper.frecuencia_hz`, `shaper.amortiguamiento`, `shaper.tolerancia_ei` | — | conformador (con el brazo quieto) |
 | `supervisor.habilitado` | bool | supervisor |
 
@@ -465,10 +490,10 @@ K_tau = k_t_caja · relacion_sinfin · eficiencia_sinfin; armadura = inercia_rot
 | `estado` | activa, bloqueada, ausente | ver sección 1 |
 | `mando` | corriente_con_modelo, torque_sin_modelo, posicion_directa | tipo de mando |
 | `motor` | nombre en `motores` | obligatorio con corriente_con_modelo |
-| `limite_mando` | A (o N·m) | protege motor y reductor |
+| `limite_mando`, `limite_mando_inf` | A (o N·m); mín por defecto = −máx | protege motor y reductor |
 | `sintonia` | polos, zeta | cómo se eligen las ganancias (por defecto polos) |
 | `polos` | [λ1, λ2, λ3, λ4] | modo polos (formato viejo: `wn` y `relacion_observador`) |
-| `wn`, `zeta`, `eps`, `zeta_observador` | rad/s, —, (0, 1], 0 = ζ | modo zeta |
+| `wn`, `zeta`, `eps` | rad/s, —, — | modo zeta (el observador usa el mismo ζ; `zeta_observador` ya no existe) |
 | `beta` | ≤ 1 | margen de inercia |
 | `alfa`, `armadura`, `alfa_gravedad`, `friccion_coulomb` | — | calibración (autotuning) |
 | `encoder` | incremental, absoluto | convención de la medición |
@@ -479,7 +504,9 @@ K_tau = k_t_caja · relacion_sinfin · eficiencia_sinfin; armadura = inercia_rot
 | `medida` | bool | si el driver reporta su posición |
 | `unidad_posicion` | rad, deg | sólo posicion_directa |
 | `posicion_bloqueo` | rad | postura si está bloqueada |
-| `v_max_fisica`, `a_max_100pct`, `jerk_max_100pct` | rad/s, rad/s², rad/s³ | trayectoria (jerk 0 = sin límite) |
+| `v_max_fisica`, `a_max_100pct`, `jerk_max_100pct` | rad/s, rad/s², rad/s³ | físicos (jerk 0 = sin límite); `a_max_100pct` también se usa para frenar con Detener |
+| `velocidad_max`, `velocidad_min`, `aceleracion_max`, `limitar_velocidad` | rad/s, rad/s, rad/s², bool | límites (por defecto ±`v_max_fisica` y `a_max_100pct`) |
+| `posicion_min`, `posicion_max`, `limitar_posicion` | rad URDF, bool | límites de posición (por defecto los del URDF; `.inf` = sin límite) |
 | `margen_limite`, `rigidez_pared`, `amortiguamiento_pared` | — | paredes virtuales |
 | `salto_max` | rad | salto creíble por muestra |
 | `pendiente_max` | A/s | límite de pendiente del mando (0 = sin límite) |
@@ -504,8 +531,9 @@ articulaciones:
 ### 12.5 Secciones globales
 
 - `lazo`: `frecuencia_control`, `referencia_objetivos`, `feedforward_gravedad`, `feedforward_aceleracion`, `rampa_gravedad` (s), `antiwindup_ganancia`, `factor_inercia_sup`, `factor_gravedad_sup`, `margen_corriente_trayectoria`, `incluir_armadura` (false en sim), `modelo_friccion` (zona_muerta | velocidad), `habilitar_al_arrancar`.
-- `trayectoria`: `factor_100pct`, `velocidad_pct_defecto`, `velocidad_pct_min`, `duracion_minima`, `objetivo_fuera_de_rango`.
-- `seguridad`: `watchdog_congelar`, `watchdog_quitar`, `paro_accion` (sin_corriente | congelar), `heartbeat_timeout`, `muestras_invalidas_max`, `error_max_deg`, `accion_error` (sostener | sin_corriente).
+- `trayectoria`: `velocidad_movimiento` (rad/s, 0 = automática), `velocidad_pct_defecto` (1–100), `velocidad_pct_min`, `modo`, `duracion_defecto`, `duracion_minima`, `duracion_max`, `objetivo_fuera_de_rango`, `generar` (false = escalón). (`factor_100pct` ya no se usa.)
+- `seguridad`: `watchdog_congelar`, `watchdog_quitar`, `paro_accion` (sin_corriente | congelar), `heartbeat_timeout`, `muestras_invalidas_max`, `error_max_deg`, `accion_error` (sostener | sin_corriente) e interruptores `watchdog`, `alargar_por_corriente`, `limitar_error`, `limitar_pendiente`, `filtrar_saltos`.
+- `limites`: `habilitados` (false = sin límites de velocidad ni posición). `ganancias`: `predeterminada` (polos | zeta).
 - `shaper`, `supervisor`, `autotune`, `diagnostico`: ver secciones 15 y 16.
 - `interfaz` (plataforma): `topico_estado`, `qos_estado_best_effort`, `tipo_mando` (float64_por_articulacion | float64_multiarray | joint_state), `patron_topico_mando` (`{articulacion}` se sustituye), `topico_mando_unico`, `patron_topico_fuerza`, tópicos de objetivos, `topico_heartbeat`, `topico_imu`, `usar_stamp_medicion`.
 - `actuador_sim` (plataforma sim): motores "reales" de la planta, servo y sostén.
@@ -536,16 +564,16 @@ k3 = Σλi, k2 = Σ_{i<j} λiλj, k1 = Σ_{i<j<k} λiλjλk, k0 = Πλi.
 
 Por defecto [8, 8, 32, 32] (wn = 8, observador 4 veces más rápido).
 
-**Dos formas de dar las ganancias** (clave `sintonia` por articulación; en la interfaz, el selector "sintonía"):
+**Dos formas de dar las ganancias** (clave `sintonia` por articulación; en la interfaz, una tabla para cada una en la pestaña Ganancias):
 
 - `polos`: los cuatro λi reales directamente.
 - `zeta`: se eligen ζ, ω<sub>n</sub> y ε, y el polinomio es
 
 ```text
-p(s) = (s² + 2 ζ ωn s + ωn²) · (s² + 2 ζo ωp s + ωp²),    ωp = ωn / ε
+p(s) = (s² + 2 ζ ωn s + ωn²) · (s² + 2 ζ ωp s + ωp²),    ωp = ωn / ε
 ```
 
-  El primer par (lento) fija cómo se cierra el error de seguimiento; el segundo (rápido) es la parte "observador" que estima la perturbación φ. ε dice cuántas veces más rápido es el observador (ε = 0.25 → 4 veces). ζo es el amortiguamiento del observador; si se deja en 0 vale lo mismo que ζ.
+  El primer par (lento) fija cómo se cierra el error de seguimiento; el segundo (rápido) es la parte "observador" que estima la perturbación φ. ε dice cuántas veces más rápido es el observador (ε = 0.25 → 4 veces). Los dos pares usan el mismo ζ (ya no hay ζ<sub>obs</sub>).
 
 Equivalencias útiles:
 
@@ -555,7 +583,9 @@ Equivalencias útiles:
 | ζ > 1 | ωn(ζ ± √(ζ²−1)), … | reales y distintos; el más lento baja (con ζ = 1.5, 0.38 ωn): más amortiguado pero converge más lento |
 | ζ < 1 | −ζωn ± j ωn√(1−ζ²), … | complejos: el error puede sobrepasar; la interfaz avisa si ζ < 0.7 |
 
-Al revés, cualquier juego de 4 polos reales λ1 ≤ λ2 ≤ λ3 ≤ λ4 se escribe como ωn = √(λ1λ2), ζ = (λ1+λ2)/(2ωn), ωp = √(λ3λ4), ζo = (λ3+λ4)/(2ωp), ε = ωn/ωp. Por eso la interfaz muestra siempre las dos vistas: la del modo elegido se edita y la otra muestra el equivalente (en gris). De zeta a polos sólo se puede pasar directo si los polos son reales (ζ ≥ 1, ζo ≥ 1); si no, escribe los 4 polos que quieras.
+Al revés, de 4 polos reales λ1 ≤ λ2 ≤ λ3 ≤ λ4 se toma ωn = √(λ1λ2), ζ = (λ1+λ2)/(2ωn), ε = ωn/√(λ3λ4). Es exacto si el par rápido tiene el mismo ζ que el lento (p. ej. [8, 8, 32, 32]); si no, es una aproximación y la interfaz lo dice. De zeta a polos sólo se puede pasar directo si los polos son reales (ζ ≥ 1); si no, escribe los 4 polos que quieras.
+
+**Validación y recomendaciones.** Sólo se rechaza una sintonía imposible: polos ≤ 0, ω<sub>n</sub>, ζ o ε ≤ 0, o un lazo discreto que es inestable incluso con el modelo perfecto (κ = 1) y sin retardo. Todo lo demás (ζ < 0.7, ε fuera de 0.12–0.5, |λ|·dt > 0.5, ω<sub>n</sub> alto, poco margen en κ) se aplica y se muestra como recomendación. El análisis (`nucleo/gpi.py: analizar_robustez`, servicio `~/comando` acción `analizar`) calcula los polos del lazo discreto (doble integrador, GPI integrado con Euler como en el código y 1 o 2 muestras de retardo) para κ de 0.02 a 20 y reporta el rango estable y el bien amortiguado (ζ ≥ 0.6); reproduce la tabla de la sección 13.3.
 
 El supervisor y el autotuning conservan la "forma" (la relación entre polos, o ζ y ε) y sólo mueven ωn.
 
@@ -670,7 +700,7 @@ Etapas:
 
 1. **Identificación**: en las posturas `autotune.posturas` (retraída, media, extendida) mueve cada articulación ±`amplitud_deg` con corriente reducida (la de sostener la postura más `factor_corriente` del margen restante). Con la aceleración de referencia (sin derivar el encoder) resuelve por mínimos cuadrados α, J_a, fricción y α_g. Si M_ii no cambia entre posturas (p. ej. J3, J4), identifica un solo factor de inercia total.
 2. **β**: tras calibrar, κ ≈ 1; β cubre la incertidumbre de α (±2σ), sin bajar de 0.6.
-3. **Ancho de banda**: en la postura media sube wn por pasos (`paso_wn`) hasta que aparece sobreimpulso u oscilación (o `wn_max`) y deja wn 35 % abajo (`margen_wn`).
+3. **Ancho de banda** (apagado por defecto; `autotune.ajustar_ancho_banda: true`): en la postura media sube wn por pasos (`paso_wn`) hasta que aparece sobreimpulso u oscilación (o `wn_max`) y deja wn 35 % abajo (`margen_wn`). Por defecto el autotuning **no cambia las ganancias**: sólo calibra el modelo y β.
 
 Se aborta (y restaura todo) si el error supera `error_aborto_deg`, si el control sale de habilitado o si la corriente queda saturada más de 0.5 s.
 
@@ -679,6 +709,8 @@ Los resultados quedan en `config/ajustes/<brazo>_<plataforma>.yaml` si se guarda
 **Antes de correrlo**: verifica que las posturas no choquen con el rover (q2 = 0 es vertical hacia arriba; q2 = −1.5707 horizontal hacia adelante).
 
 ### 15.2 Supervisor
+
+Se enciende o apaga en Límites › Seguridad (`supervisor.habilitado`). Apágalo para comparar sintonías o medir el ISE: si no, puede cambiar ω<sub>n</sub> a mitad de una prueba.
 
 Tras cada movimiento observa `supervisor.ventana` segundos. Si el sobreimpulso supera max(`umbral_sobreimpulso_deg`, `umbral_sobreimpulso_pct`·|Δq|) o hay más de `cruces_max` cruces del error, multiplica los polos de esa articulación por `factor_reduccion` (0.85) sin bajar de `wn_min`, y lo registra en los eventos. **Nunca sube ganancias.** Si κ estimado es < 0.6, no baja wn (no ayudaría) y pide el autotuning.
 

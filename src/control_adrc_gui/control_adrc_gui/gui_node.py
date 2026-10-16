@@ -9,7 +9,8 @@ con el control usando ÚNICAMENTE sus interfaces públicas de ROS 2:
                /brazo/interfaz/heartbeat       Empty (sólo si hay navegador)
     servicios  /adrc_simple/{habilitar, paro_emergencia, liberar_paro,
                modo_calibracion, cargar_perfil, guardar_configuracion,
-               estimar_modo, set_parameters}
+               estimar_modo, configuracion, comando,
+               set_parameters_atomically}
     acciones   /adrc_simple/{mover_a, autotune}
 
 No hace falta instalar nada: corre en la Jetson (o en WSL) y se abre desde
@@ -49,8 +50,8 @@ from std_srvs.srv import SetBool, Trigger
 from control_adrc_gui.servidor import ServidorWeb
 from control_adrc_interfaces.action import Autotune, MoverA
 from control_adrc_interfaces.msg import EstadoControl
-from control_adrc_interfaces.srv import (CargarPerfil, Configuracion,
-                                         GuardarConfiguracion)
+from control_adrc_interfaces.srv import (CargarPerfil, Comando,
+                                         Configuracion, GuardarConfiguracion)
 
 
 def _es_wsl() -> bool:
@@ -133,6 +134,8 @@ class NodoGui(Node):
                                        callback_group=cb),
             'configuracion': self.create_client(
                 Configuracion, f'{ctrl}/configuracion', callback_group=cb),
+            'comando': self.create_client(Comando, f'{ctrl}/comando',
+                                          callback_group=cb),
             # Atómico: los campos de la sintonía (wn, ζ, ε o los polos)
             # llegan juntos y se validan como un conjunto.
             'parametros': self.create_client(
@@ -221,6 +224,10 @@ class NodoGui(Node):
             'error_deg': list(m.error_deg),
             'mando_valor': list(m.mando_valor),
             'limite_mando': list(m.limite_mando),
+            'limite_mando_inf': list(m.limite_mando_inf),
+            'pos_min_deg': list(m.pos_min_deg),
+            'pos_max_deg': list(m.pos_max_deg),
+            'ise': list(m.ise),
             'phi_hat': list(m.phi_hat), 'kappa': list(m.kappa),
             'wn': list(m.wn),
             'polos': [list(m.polos[4 * i:4 * i + 4]) for i in range(n)],
@@ -228,7 +235,7 @@ class NodoGui(Node):
                            for i in range(n)],
             'sintonia': list(m.sintonia),
             'wn_sintonia': list(m.wn_sintonia), 'zeta': list(m.zeta),
-            'eps': list(m.eps), 'zeta_observador': list(m.zeta_observador),
+            'eps': list(m.eps),
             'beta': list(m.beta), 'alfa': list(m.alfa),
             'armadura': list(m.armadura),
             'alfa_gravedad': list(m.alfa_gravedad),
@@ -240,6 +247,11 @@ class NodoGui(Node):
             'velocidad_pct_defecto': m.velocidad_pct_defecto,
             'modo_trayectoria': m.modo_trayectoria,
             'duracion_defecto': m.duracion_defecto,
+            'velocidad_movimiento': m.velocidad_movimiento,
+            'sintonia_predeterminada': m.sintonia_predeterminada,
+            'prueba_activa': m.prueba_activa,
+            'prueba_texto': m.prueba_texto,
+            'version_config': m.version_config,
             'shaper': {'tipo': m.shaper_tipo,
                        'frecuencia_hz': m.shaper_frecuencia_hz,
                        'amortiguamiento': m.shaper_amortiguamiento},
@@ -339,19 +351,30 @@ class NodoGui(Node):
                 return False, 'No hay autotuning en curso', {}
             gh.cancel_goal_async()
             return True, 'Cancelación pedida', {}
-        if accion == 'cancelar_movimiento':
-            gh = self._goal_mover
-            if gh is None:
-                return False, 'No hay movimiento en curso', {}
-            gh.cancel_goal_async()
-            return True, 'Cancelación pedida', {}
+        if accion in ('detener', 'cancelar_movimiento'):
+            # Frena suave (movimiento de cualquier origen y prueba); la
+            # acción mover_a de esta página termina como "detenido".
+            r = self._llamar('comando', Comando.Request(accion='detener',
+                                                        datos='{}'))
+            return r.exito, r.mensaje, {}
+        if accion in ('fijar_cero', 'reiniciar_ise', 'probar', 'analizar'):
+            r = self._llamar('comando', Comando.Request(
+                accion=accion, datos=json.dumps(d.get('datos') or {})),
+                10.0)
+            extra = {}
+            if r.datos:
+                extra['resultado'] = json.loads(r.datos)
+            return r.exito, r.mensaje, extra
         return False, f'Acción desconocida: {accion}', {}
 
     def _parametros(self, params: dict):
         req = SetParametersAtomically.Request()
         for nombre, valor in params.items():
             v = ParameterValue()
-            if isinstance(valor, bool):
+            if valor is None:           # "sin límite" desde la página
+                v.type = ParameterType.PARAMETER_DOUBLE
+                v.double_value = float('nan')
+            elif isinstance(valor, bool):
                 v.type, v.bool_value = ParameterType.PARAMETER_BOOL, valor
             elif isinstance(valor, (int, float)):
                 v.type = ParameterType.PARAMETER_DOUBLE

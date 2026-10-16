@@ -105,7 +105,9 @@ lazo:
   margen_corriente_trayectoria: 0.9
 
 trayectoria:
-  factor_100pct: 0.5
+  # 100 % = 0.6 rad/s para la articulación que más se mueve (50 % ≈ lo
+  # que antes daba 50 % en J1). 0 = automática (la menor velocidad máxima).
+  velocidad_movimiento: 0.6
   velocidad_pct_defecto: 50.0
   velocidad_pct_min: 1.0
   duracion_minima: 0.5

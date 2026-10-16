@@ -20,18 +20,22 @@ p(s) (la "sintonía" de cada articulación):
   * modo "polos": los cuatro λi reales y positivos,
         k3 = Σ λi,  k2 = Σ_{i<j} λiλj,  k1 = Σ_{i<j<k} λiλjλk,  k0 = Π λi.
   * modo "zeta": dos pares de segundo orden,
-        p(s) = (s^2 + 2 ζ wn s + wn^2) (s^2 + 2 ζo wp s + wp^2),
-        wp = wn / ε,   ζo = ζ salvo que se indique otro,
+        p(s) = (s^2 + 2 ζ wn s + wn^2) (s^2 + 2 ζ wp s + wp^2),
+        wp = wn / ε,
     el par lento (ζ, wn) fija cómo converge el error y el par rápido
-    (ζo, wp) es la parte "observador" que estima la perturbación; ε < 1
+    (ζ, wp) es la parte "observador" que estima la perturbación; ε < 1
     dice cuántas veces más rápido es el observador. Con ζ ≥ 1 los cuatro
     polos son reales (sin sobreimpulso del error); con ζ < 1 son
     complejos y el error puede sobrepasar. ζ = 1 equivale exactamente a
     polos [wn, wn, wn/ε, wn/ε] (p. ej. [8, 8, 32, 32] = wn 8, ζ 1, ε 0.25).
 
-Cualquier juego de 4 polos reales se puede escribir también como (wn, ζ,
-ε, ζo) agrupando los dos lentos y los dos rápidos, así que la interfaz
-muestra siempre las dos vistas.
+La interfaz muestra siempre las dos vistas; de polos a (wn, ζ, ε) la
+vista es exacta si el par lento y el rápido tienen el mismo ζ.
+
+Validación. Sólo se rechaza lo imposible (polos <= 0, o un lazo discreto
+inestable incluso con modelo perfecto y sin retardo). El resto son
+recomendaciones: `analizar_robustez` calcula el rango de kappa estable y
+bien amortiguado con 1 y 2 muestras de retardo (como la guía, 13.3).
 
 Con kappa ≠ 1 el polinomio es  s^3 (s+k3) + kappa (k2 s^2 + k1 s + k0);
 con la medición retrasada 1–2 muestras a 200 Hz el lazo es estable para
@@ -63,8 +67,8 @@ from typing import Optional, Sequence, Tuple
 import numpy as np
 
 MODOS_SINTONIA = ('polos', 'zeta')
-ZETA_MIN = 0.2
-ZETA_MAX = 5.0
+# Retardos de medición (en muestras) con que se analiza la robustez.
+RETARDOS_ANALISIS = (1, 2)
 
 
 def ganancias_desde_polos(polos: Sequence[float]):
@@ -100,9 +104,12 @@ class Sintonia:
     """Cómo se eligen los 4 polos del GPI de una articulación.
 
     modo "polos": usa `polos` (λ1..λ4 > 0).
-    modo "zeta": usa wn, zeta, eps y zeta_observador (<= 0 -> igual a
-    zeta). Los campos del otro modo se guardan como vista equivalente
-    (ver `completa`), sólo para mostrarlos.
+    modo "zeta": usa wn, zeta y eps; los dos pares tienen el mismo ζ
+    (p(s) = (s²+2ζ wn s+wn²)(s²+2ζ wp s+wp²), wp = wn/eps). Los campos del
+    otro modo se guardan como vista equivalente (ver `completa`), sólo
+    para mostrarlos. De polos a ζ la vista es exacta si el par lento y el
+    rápido tienen el mismo ζ (p. ej. [8, 8, 32, 32]); si no, es la
+    aproximación con ζ y wn del par lento.
     """
 
     modo: str = 'polos'
@@ -110,7 +117,6 @@ class Sintonia:
     wn: float = 8.0
     zeta: float = 1.0
     eps: float = 0.25
-    zeta_observador: float = 0.0
 
     # -- construcción ---------------------------------------------------
     @staticmethod
@@ -122,18 +128,10 @@ class Sintonia:
         return Sintonia(modo='polos', polos=p).completa()
 
     @staticmethod
-    def desde_zeta(wn: float, zeta: float, eps: float,
-                   zeta_observador: float = 0.0) -> 'Sintonia':
+    def desde_zeta(wn: float, zeta: float, eps: float) -> 'Sintonia':
         """Sintonía en modo zeta (con la vista de polos equivalente)."""
         return Sintonia(modo='zeta', wn=float(wn), zeta=float(zeta),
-                        eps=float(eps),
-                        zeta_observador=float(zeta_observador)).completa()
-
-    @property
-    def zeta_obs(self) -> float:
-        """ζ del par rápido (observador)."""
-        return self.zeta if self.zeta_observador <= 0.0 else \
-            self.zeta_observador
+                        eps=float(eps)).completa()
 
     # -- polinomio --------------------------------------------------------
     def polinomio(self) -> np.ndarray:
@@ -141,7 +139,7 @@ class Sintonia:
         if self.modo == 'polos':
             return np.poly(-np.asarray(self.polos, dtype=float))
         wp = self.wn / self.eps
-        return np.polymul(_par(self.zeta, self.wn), _par(self.zeta_obs, wp))
+        return np.polymul(_par(self.zeta, self.wn), _par(self.zeta, wp))
 
     def coeficientes(self) -> Tuple[float, float, float, float]:
         """(k3, k2, k1, k0)."""
@@ -155,7 +153,7 @@ class Sintonia:
         else:
             r = np.concatenate([
                 _raices_par(self.zeta, self.wn),
-                _raices_par(self.zeta_obs, self.wn / self.eps)])
+                _raices_par(self.zeta, self.wn / self.eps)])
         return r[np.lexsort((r.imag, np.abs(r)))]
 
     def wn_efectivo(self) -> float:
@@ -171,22 +169,30 @@ class Sintonia:
             if p[0] <= 0.0:
                 return self
             w1, z1 = _par_desde_reales(p[0], p[1])
-            w2, z2 = _par_desde_reales(p[2], p[3])
-            zo = 0.0 if abs(z2 - z1) < 1e-9 else z2
-            return replace(self, wn=w1, zeta=z1, eps=w1 / w2,
-                           zeta_observador=zo)
+            w2, _ = _par_desde_reales(p[2], p[3])
+            return replace(self, wn=w1, zeta=z1, eps=w1 / w2)
         if self.wn <= 0.0 or self.eps <= 0.0:
             return self
         r = self.raices()
         return replace(self, polos=tuple(float(x) for x in -r.real))
+
+    def vista_zeta_exacta(self) -> bool:
+        """True si (wn, ζ, ε) reproduce exactamente estos polos."""
+        if self.modo == 'zeta':
+            return True
+        p = sorted(self.polos)
+        if p[0] <= 0.0:
+            return False
+        z1 = _par_desde_reales(p[0], p[1])[1]
+        z2 = _par_desde_reales(p[2], p[3])[1]
+        return abs(z1 - z2) < 1e-6
 
     def escalada(self, factor: float) -> 'Sintonia':
         """Multiplica todos los polos (o wn) por `factor`."""
         f = float(factor)
         if self.modo == 'polos':
             return Sintonia.desde_polos([p * f for p in self.polos])
-        return Sintonia.desde_zeta(self.wn * f, self.zeta, self.eps,
-                                   self.zeta_observador)
+        return Sintonia.desde_zeta(self.wn * f, self.zeta, self.eps)
 
     def con_wn(self, wn: float) -> 'Sintonia':
         """Misma forma, con el ancho de banda de referencia = wn."""
@@ -199,7 +205,14 @@ class Sintonia:
     # -- validación -------------------------------------------------------
     def validar(self, dt: Optional[float] = None,
                 wn_min: float = 0.0) -> None:
-        """ValueError con un mensaje claro si la sintonía no sirve."""
+        """Lanza ValueError sólo si la sintonía es imposible.
+
+        Imposible = no define un polinomio estable (polos <= 0, wn <= 0,
+        ε <= 0, ζ <= 0) o, con `dt`, el lazo discreto es inestable incluso
+        con el modelo perfecto (κ = 1) y sin retardo: eso no se arregla con
+        nada. Todo lo demás (ζ bajo, observador lento, polos muy rápidos
+        para el retardo...) son recomendaciones: ver `recomendaciones()`.
+        """
         if self.modo not in MODOS_SINTONIA:
             raise ValueError(f'sintonia="{self.modo}" no válida; usa '
                              f'{list(MODOS_SINTONIA)}')
@@ -210,55 +223,192 @@ class Sintonia:
         else:
             if not self.wn > 0.0:
                 raise ValueError('wn debe ser > 0')
-            if not 0.0 < self.eps <= 1.0:
-                raise ValueError(f'eps={self.eps} fuera de (0, 1]: el '
-                                 f'observador debe ser igual o más rápido '
-                                 f'que el lazo (wp = wn/eps)')
-            for nom, z in (('zeta', self.zeta),
-                           ('zeta_observador', self.zeta_obs)):
-                if not ZETA_MIN <= z <= ZETA_MAX:
-                    raise ValueError(f'{nom}={z} fuera de [{ZETA_MIN}, '
-                                     f'{ZETA_MAX}]')
+            if not self.eps > 0.0:
+                raise ValueError(f'eps={self.eps} debe ser > 0 (wp = wn/eps)')
+            if not self.zeta > 0.0:
+                raise ValueError(f'zeta={self.zeta} debe ser > 0 (con ζ <= 0 '
+                                 f'el polinomio no es estable)')
         if self.wn_efectivo() < wn_min:
             raise ValueError(f'el ancho de banda ({self.wn_efectivo():.2f} '
                              f'rad/s) debe ser >= {wn_min}')
-        if dt is not None:
+        if dt is not None and not estable_discreto(self, dt, 1.0, 0):
             rapido = float(np.max(np.abs(self.raices())))
-            if rapido * dt > 0.5:
-                raise ValueError(
-                    f'el polo más rápido ({rapido:.1f} rad/s) da |λ|·dt = '
-                    f'{rapido * dt:.2f} > 0.5 a {1.0 / dt:.0f} Hz; baja wn, '
-                    f'sube eps o baja los polos')
+            raise ValueError(
+                f'a {1.0 / dt:.0f} Hz el lazo es inestable incluso con el '
+                f'modelo perfecto y sin retardo (polo más rápido '
+                f'{rapido:.1f} rad/s, |λ|·dt = {rapido * dt:.2f}); baja los '
+                f'polos o wn, o sube eps')
 
     def advertencias(self) -> list:
-        """Avisos no fatales (ζ < 0.7 -> sobreimpulso del error)."""
+        """Avisos cortos (los que también se escriben en el log)."""
         avisos = []
-        z = min(self.completa().zeta, self.completa().zeta_obs)
-        if z < 0.7:
+        z = self.completa().zeta
+        if self.modo == 'zeta' and z < 0.7:
             avisos.append(f'ζ={z:.2f} < 0.7: polos complejos poco '
                           f'amortiguados; el error de seguimiento puede '
-                          f'oscilar. Lo recomendado es ζ >= 0.9.')
+                          f'oscilar. Se recomienda ζ entre 1 y 1.3.')
         return avisos
 
     def describir(self) -> str:
         """Texto corto para logs."""
         if self.modo == 'polos':
             return 'polos [' + ', '.join(f'{p:.2f}' for p in self.polos) + ']'
-        return (f'wn {self.wn:.2f}, ζ {self.zeta:.2f}, ε {self.eps:.3f}'
-                + (f', ζo {self.zeta_observador:.2f}'
-                   if self.zeta_observador > 0.0 else ''))
+        return f'wn {self.wn:.2f}, ζ {self.zeta:.2f}, ε {self.eps:.3f}'
 
     def a_dict(self) -> dict:
         """Lo que se guarda en el YAML (sólo los campos de su modo)."""
         if self.modo == 'polos':
             return {'sintonia': 'polos',
                     'polos': [round(float(p), 4) for p in self.polos]}
-        d = {'sintonia': 'zeta', 'wn': round(float(self.wn), 4),
-             'zeta': round(float(self.zeta), 4),
-             'eps': round(float(self.eps), 4)}
-        if self.zeta_observador > 0.0:
-            d['zeta_observador'] = round(float(self.zeta_observador), 4)
-        return d
+        return {'sintonia': 'zeta', 'wn': round(float(self.wn), 4),
+                'zeta': round(float(self.zeta), 4),
+                'eps': round(float(self.eps), 4)}
+
+
+# ----------------------------------------------------------------------
+# Análisis del lazo discreto (recomendaciones, no imposiciones)
+# ----------------------------------------------------------------------
+def _matriz_lazo(k: Tuple[float, float, float, float], kappa: float,
+                 dt: float, retardo: int) -> np.ndarray:
+    """Matriz de estado del lazo discreto.
+
+    Doble integrador q'' = κ v (retención de orden cero), medición
+    retrasada `retardo` muestras y el GPI integrado con Euler exactamente
+    como en `GPI.calcular` / `GPI.integrar`.
+
+    Estado: [q, q', s1, s2, q(k-1), ..., q(k-retardo)].
+    """
+    k3, k2, k1, k0 = k
+    n = 4 + retardo
+    e = np.zeros(n)
+    e[0 if retardo == 0 else 3 + retardo] = 1.0
+    v = -k2 * e
+    v[3] += k2 * k3 - k1
+    v[2] -= k0
+    a = np.zeros((n, n))
+    a[0, 0], a[0, 1] = 1.0, dt
+    a[0] += 0.5 * dt * dt * kappa * v
+    a[1, 1] = 1.0
+    a[1] += dt * kappa * v
+    a[2, 2], a[2, 3] = 1.0, dt
+    a[3, 3] = 1.0 - dt * k3
+    a[3] += dt * e
+    if retardo > 0:
+        a[4, 0] = 1.0
+        for i in range(1, retardo):
+            a[4 + i, 3 + i] = 1.0
+    return a
+
+
+def _polos_lazo(s: Sintonia, dt: float, kappa: float,
+                retardo: int) -> np.ndarray:
+    return np.linalg.eigvals(_matriz_lazo(s.coeficientes(), kappa, dt,
+                                          retardo))
+
+
+def estable_discreto(s: Sintonia, dt: float, kappa: float = 1.0,
+                     retardo: int = 0) -> bool:
+    """True si el lazo discreto es estable con ese κ y ese retardo."""
+    return bool(np.max(np.abs(_polos_lazo(s, dt, kappa, retardo))) < 1.0)
+
+
+def _amortiguamiento_min(z: np.ndarray, dt: float) -> float:
+    z = z[np.abs(z) > 1e-6]        # las muestras de retardo (z = 0) no cuentan
+    if z.size == 0:
+        return 1.0
+    sc = np.log(z.astype(complex)) / dt
+    return float(np.min(-sc.real / np.maximum(np.abs(sc), 1e-12)))
+
+
+def analizar_robustez(s: Sintonia, dt: float,
+                      retardos: Sequence[int] = RETARDOS_ANALISIS,
+                      zeta_bien: float = 0.6) -> dict:
+    """Rango de κ = M_ctrl/M_real estable y bien amortiguado.
+
+    Para cada retardo de medición: rango de κ en el que el lazo discreto
+    es estable y en el que queda bien amortiguado (ζ de los polos >=
+    zeta_bien). Devuelve también recomendaciones en texto.
+
+    Es la misma cuenta de la guía (sección 13.3): no impone nada, sólo
+    informa. κ < 1 = el modelo subestima la inercia; κ > 1 = la
+    sobreestima.
+    """
+    ks = np.geomspace(0.02, 20.0, 400)
+    i1 = int(np.argmin(np.abs(ks - 1.0)))
+
+    def rango(mascara):
+        if not mascara[i1]:
+            return None
+        lo = hi = i1
+        while lo > 0 and mascara[lo - 1]:
+            lo -= 1
+        while hi < ks.size - 1 and mascara[hi + 1]:
+            hi += 1
+        return [round(float(ks[lo]), 3), round(float(ks[hi]), 3)]
+
+    por_retardo = []
+    for d in retardos:
+        est = np.zeros(ks.size, dtype=bool)
+        zmin = np.zeros(ks.size)
+        for i, kap in enumerate(ks):
+            z = _polos_lazo(s, dt, float(kap), int(d))
+            est[i] = np.max(np.abs(z)) < 1.0
+            zmin[i] = _amortiguamiento_min(z, dt)
+        por_retardo.append({
+            'retardo': int(d), 'estable': rango(est),
+            'bien_amortiguado': rango(est & (zmin >= zeta_bien)),
+            'zeta_kappa_1': round(float(zmin[i1]), 3)})
+    return {'por_retardo': por_retardo,
+            'recomendaciones': recomendaciones(s, dt, por_retardo)}
+
+
+def recomendaciones(s: Sintonia, dt: float, por_retardo=None) -> list:
+    """Recomendaciones en texto (nada de esto bloquea la sintonía)."""
+    r = []
+    c = s.completa()
+    raices = s.raices()
+    rapido = float(np.max(np.abs(raices)))
+    zeta = float(np.min(-raices.real / np.abs(raices)))
+    if zeta < 0.7:
+        r.append(f'ζ = {zeta:.2f} < 0.7: polos complejos poco amortiguados, '
+                 f'el error puede oscilar. Recomendado: ζ entre 1 y 1.3.')
+    elif c.zeta > 2.0:
+        r.append(f'ζ = {c.zeta:.2f} > 2: el polo más lento queda en '
+                 f'{min(c.polos):.2f} rad/s y la convergencia es lenta.')
+    if c.eps > 0.5:
+        r.append(f'ε = {c.eps:.2f} > 0.5: el observador es casi tan lento '
+                 f'como el lazo; rechaza peor las perturbaciones. '
+                 f'Recomendado: ε ≈ 0.25.')
+    elif c.eps < 0.12:
+        r.append(f'ε = {c.eps:.2f} < 0.12: observador muy rápido; amplifica '
+                 f'ruido y retardo. Recomendado: ε ≈ 0.25.')
+    if rapido * dt > 0.5:
+        r.append(f'El polo más rápido ({rapido:.0f} rad/s) da |λ|·dt = '
+                 f'{rapido * dt:.2f} > 0.5 a {1.0 / dt:.0f} Hz: la '
+                 f'discretización y el retardo pesan mucho.')
+    if c.wn_efectivo() > 25.0:
+        r.append(f'ωn = {c.wn_efectivo():.1f} rad/s es alto: más ruido en '
+                 f'la corriente y más sensible al retardo.')
+    if por_retardo:
+        d2 = por_retardo[-1]
+        if d2['estable'] is None:
+            r.append(f'Con {d2["retardo"]} muestras de retardo el lazo es '
+                     f'inestable aun con κ = 1.')
+        else:
+            lo, hi = d2['estable']
+            if hi < 2.0:
+                r.append(f'Poco margen si el modelo sobreestima la inercia: '
+                         f'con {d2["retardo"]} muestras de retardo es '
+                         f'inestable para κ > {hi:.2f}.')
+            if lo > 0.4:
+                r.append(f'Poco margen si el modelo subestima la inercia: '
+                         f'inestable para κ < {lo:.2f}.')
+            if d2['bien_amortiguado'] is None:
+                r.append('Con retardo de medición no queda ningún κ bien '
+                         'amortiguado (ζ < 0.6): espera oscilación.')
+    if not r:
+        r.append('Sintonía dentro de lo recomendado.')
+    return r
 
 
 def _como_sintonia(x) -> Sintonia:

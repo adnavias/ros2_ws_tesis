@@ -11,10 +11,14 @@ manda objetivos y espera a que terminen. Etapas:
        mínimos cuadrados alfa, J_a, fricción y alfa_g (identificacion.py).
     2. kappa y beta. Con el modelo ya calibrado kappa ≈ 1; beta se elige
        para cubrir la incertidumbre de alfa (elegir_beta).
-    3. Ancho de banda. En la postura media se sube wn por pasos
+    3. (Opcional, apagado por defecto: `ajustar_ancho_banda: true`)
+       Ancho de banda. En la postura media se sube wn por pasos
        (`paso_wn`) con movimientos de `amplitud_wn_deg`; en cuanto aparece
        sobreimpulso u oscilación (mismo criterio que el supervisor) se
        detiene y se deja wn = (1 - margen_wn) · wn_que_falló.
+
+Por defecto el autotuning SÓLO calibra el modelo (alfa, armadura,
+fricción, alfa_g) y beta: las ganancias (polos o ζ, wn, ε) no se tocan.
 
 Seguridad: se aborta (y se restauran las ganancias y límites originales)
 si el error supera `error_aborto_deg`, si el control sale de "habilitado"
@@ -274,7 +278,24 @@ class Autotune:
             }
             self.log(f'Autotune {nom}: {self.resultados[nom]}')
 
-        # --- 3. Ancho de banda ---
+        if not calibradas:
+            raise AbortoAutotune('ninguna articulación se pudo identificar')
+        if bool(cfg.get('ajustar_ancho_banda', False)):
+            yield from self._ancho_de_banda(posturas, calibradas, pct, total,
+                                            hecho)
+        sin = [n for n in self.nombres if n not in calibradas]
+        texto = 'Autotuning terminado (modelo y beta; ganancias sin cambio)'
+        if bool(cfg.get('ajustar_ancho_banda', False)):
+            texto = 'Autotuning terminado (modelo, beta y ancho de banda)'
+        if sin:
+            texto += f' (sin cambios en {", ".join(sin)}: ver resultados)'
+        self._terminar(True, texto, restaurar=False)
+        yield
+
+    def _ancho_de_banda(self, posturas, calibradas, pct, total, hecho):
+        """Etapa 3 (opcional): sube wn hasta que oscila y deja margen."""
+        c = self.ctrl
+        cfg = self.cfg
         media = posturas.get('media', next(iter(posturas.values())))
         self.etapa = 'ancho de banda: postura media'
         yield from self._mover(media, pct)
@@ -335,21 +356,13 @@ class Autotune:
                 None if wn_falla is None else round(wn_falla, 2))
             self.log(f'Autotune {nom}: wn final {wn_final:.2f} rad/s '
                      f'(oscila en {wn_falla})')
-        sin = [n for n in self.nombres if n not in calibradas]
-        if not calibradas:
-            raise AbortoAutotune('ninguna articulación se pudo identificar')
-        texto = 'Autotuning terminado'
-        if sin:
-            texto += f' (sin cambios en {", ".join(sin)}: ver resultados)'
-        self._terminar(True, texto, restaurar=False)
-        yield
 
     def _reducir_corriente(self, g: int) -> None:
         """Límite reducido para la articulación excitada: la corriente de
         sostener la postura más `factor_corriente` del margen restante."""
         c = self.ctrl
         f = float(self.cfg['factor_corriente'])
-        lim = float(c.limite[g])
+        lim = float(min(c.limite[g], -c.limite_inf[g]))
         hold = 0.0
         sel = list(c.g_mod)
         if g in sel:
