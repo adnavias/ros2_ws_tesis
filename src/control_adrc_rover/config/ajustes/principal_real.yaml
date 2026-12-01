@@ -1,0 +1,34 @@
+# Ajustes del brazo "principal" en la plataforma "real"
+# (ganancias, calibración y cambios de plataforma guardados desde la interfaz o el
+# autotuning). Se aplican ENCIMA del perfil y de la plataforma al arrancar.
+# Editable a mano. Si lo borras, el control arranca con los valores de fábrica.
+# Guardado: 2026-10-15 18:38:04
+# Origen: copiado de la Jetson (config/ajustes/principal_real.yaml) el
+# 2026-12-01; son las ganancias y la calibración (autotuning de J1) con que
+# corre el brazo real.
+articulaciones:
+  Joint_1:
+    encoder: incremental
+    sintonia: zeta
+    wn: 0.85
+    zeta: 1.0
+    eps: 0.25
+    beta: 0.9745
+    alfa: 0.5925
+    armadura: 0.4605
+    alfa_gravedad: 1.0
+    friccion_coulomb: 0.2835
+    limite_mando: 5.0
+  Joint_2:
+    encoder: incremental
+trayectoria:
+  velocidad_pct_defecto: 50.0
+  modo: velocidad
+  duracion_defecto: 2.0
+shaper:
+  tipo: ninguno
+  frecuencia_hz: 2.0
+  amortiguamiento: 0.05
+  tolerancia_ei: 0.05
+supervisor:
+  habilitado: true
