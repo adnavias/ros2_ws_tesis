@@ -699,7 +699,17 @@ interfaz:
   espera_max_estado: 0.0     # 0 = 1 periodo del lazo
 ```
 
-Una articulación puede tener su propio tópico con `articulaciones.<J>.topico_estado`. Sólo se suscribe a las articulaciones activas y medidas (con `montadas:=2`, sólo J1 y J2). **Ya no hay que lanzar `arm_feedback_translator`**; si sigue corriendo no estorba, pero sobra.
+Así queda el grafo de nodos en el robot:
+
+```text
+ANTES:  talon_joints_node / epos4_torque_node ──/arm_feedback/jointN_deg──► arm_feedback_translator ──/joint_states──► adrc_simple ──/arm_teleop/jointN/current──► drivers
+AHORA:  talon_joints_node / epos4_torque_node ──/arm_feedback/jointN_deg──► adrc_simple ──/arm_teleop/jointN/current──► drivers
+                                                                           └──/joint_states (opcional, para RViz u otros)
+```
+
+Con `topico_publicar_estado: "/joint_states"` (así viene en `real.yaml`) el control re-publica la medición igual que el traductor: JointState con los nombres del driver y la posición en rad, sin signo ni offset, sólo de las articulaciones que llegan. Si nadie usa `/joint_states`, pon `""` y te ahorras ese mensaje.
+
+Una articulación puede tener su propio tópico con `articulaciones.<J>.topico_estado`. Sólo se suscribe a las articulaciones activas y medidas (con `montadas:=2`, sólo J1 y J2). **Ya no hay que lanzar `arm_feedback_translator`. Si sigue corriendo, deténlo**: él y el control publicarían los dos en `/joint_states`.
 
 Cómo junta las muestras:
 

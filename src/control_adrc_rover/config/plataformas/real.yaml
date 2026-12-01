@@ -25,6 +25,10 @@ interfaz:
   patron_topico_estado: "/arm_feedback/joint{n}_deg"   # {n} = 1..5
   unidad_estado: "deg"
   espera_max_estado: 0.0                         # 0 = 1 periodo del lazo
+  # El control re-publica la medición en /joint_states (JointState [rad],
+  # como el traductor) por si otro nodo la usa (RViz, robot_state_publisher).
+  # Si nadie la usa, pon "" y se ahorra ese mensaje.
+  topico_publicar_estado: "/joint_states"
   topico_estado: "/joint_states"                 # sólo con tipo_estado joint_state
   qos_estado_best_effort: false
   tipo_mando: "float64_por_articulacion"

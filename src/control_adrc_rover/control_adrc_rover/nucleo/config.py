@@ -319,6 +319,10 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         # [s] tras la primera muestra nueva, cuánto se espera a las demás
         # antes de ejecutar el paso con las que haya (0 = 1 periodo).
         'espera_max_estado': 0.0,
+        # Si no está vacío, el control re-publica ahí la medición como
+        # sensor_msgs/JointState [rad] (lo que hacía arm_feedback_translator
+        # en /joint_states), para RViz u otros nodos. "" = no publicar.
+        'topico_publicar_estado': '',
         'qos_estado_best_effort': False,
         'tipo_mando': 'float64_por_articulacion',
         'patron_topico_mando': '/brazo/{articulacion}/cmd_actuador',
@@ -742,6 +746,10 @@ def validar(cfg: ConfigBrazo) -> None:
                     f'en patron_topico_estado o da a cada una su '
                     f'`topico_estado`.')
             vistos[t] = a.nombre
+        pub = cfg.interfaz.get('topico_publicar_estado')
+        if pub and pub in vistos:
+            raise ErrorConfig(f'interfaz.topico_publicar_estado "{pub}" es '
+                              f'el tópico de medición de {vistos[pub]}')
     _elegir(cfg.shaper['tipo'], SHAPERS, 'tipo', 'shaper')
     _elegir(cfg.seguridad['paro_accion'], PAROS, 'paro_accion', 'seguridad')
     _elegir(cfg.seguridad['accion_error'], ('sostener', 'sin_corriente'),

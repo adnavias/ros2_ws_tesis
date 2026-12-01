@@ -133,7 +133,8 @@ CAMPOS_ARTICULACION = tuple(RANGOS)
 EDITABLE_INTERFAZ = {
     'tipo_estado': str, 'topico_estado': str,
     'patron_topico_estado': str, 'unidad_estado': str,
-    'espera_max_estado': float, 'qos_estado_best_effort': bool,
+    'espera_max_estado': float, 'topico_publicar_estado': str,
+    'qos_estado_best_effort': bool,
     'tipo_mando': str, 'patron_topico_mando': str,
     'topico_mando_unico': str, 'topico_imu': str,
     'usar_stamp_medicion': bool,
@@ -204,6 +205,8 @@ class NodoControl(NodoBase):
         # Medición por Float64 de cada articulación (tipo_estado
         # float64_por_articulacion)
         self._sinc: Optional[SincronizadorEstado] = None
+        self._pub_js = None
+        self._nombres_js: List[str] = []
         self._topicos_estado: List[str] = []
         self._escala_estado = 1.0
         self._faltan_reportadas: set = set()
@@ -388,6 +391,7 @@ class NodoControl(NodoBase):
         qos = (qos_profile_sensor_data if itf['qos_estado_best_effort']
                else QoSProfile(depth=10))
         self._sinc = None
+        self._pub_js = None
         self._topicos_estado = []
         self._faltan_reportadas = set()
         if itf['tipo_estado'] == 'float64_por_articulacion':
@@ -411,6 +415,12 @@ class NodoControl(NodoBase):
                     callback_group=self.cb_lazo))
             r.append(self.create_timer(1.0 / f_ctrl, self._cb_sincronizar,
                                        callback_group=self.cb_lazo))
+            if itf.get('topico_publicar_estado'):
+                self._pub_js = self.create_publisher(
+                    JointState, itf['topico_publicar_estado'], 10)
+                r.append(self._pub_js)
+                self._nombres_js = [ctrl.movibles[k].nombre_en_estado
+                                    for k in ctrl.k_med]
         else:
             r.append(self.create_subscription(
                 JointState, itf['topico_estado'], self._cb_estado, qos,
@@ -962,8 +972,10 @@ class NodoControl(NodoBase):
     def _descripcion_estado(self) -> str:
         itf = self.cfg.interfaz
         if itf['tipo_estado'] == 'float64_por_articulacion':
+            pub = itf.get('topico_publicar_estado')
             return (f'{self._topicos_estado or itf["patron_topico_estado"]} '
-                    f'(Float64 [{itf["unidad_estado"]}])')
+                    f'(Float64 [{itf["unidad_estado"]}])'
+                    + (f'; re-publica JointState en {pub}' if pub else ''))
         return f'{itf["topico_estado"]} (JointState [rad])'
 
     def _cb_estado_float(self, j: int, msg: Float64) -> None:
@@ -1007,7 +1019,16 @@ class NodoControl(NodoBase):
     def _paso_float(self, ahora: float) -> None:
         sinc = self._sinc
         raw = sinc.tomar(ahora)
-        t = self.get_clock().now().nanoseconds * 1e-9
+        stamp = self.get_clock().now()
+        t = stamp.nanoseconds * 1e-9
+        if self._pub_js is not None:
+            # misma salida que arm_feedback_translator: nombres del driver y
+            # posición [rad] sin signo ni offset, sólo de las que llegan
+            js = JointState()
+            js.header.stamp = stamp.to_msg()
+            js.name = list(self._nombres_js)
+            js.position = raw.tolist()
+            self._pub_js.publish(js)
         t_rx = sinc.t_mas_viejo()
         self._paso_medicion(raw, t, ahora if t_rx is None else t_rx)
         # Aviso si la medición llega más lento que el lazo: el dt se recorta

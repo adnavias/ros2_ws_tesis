@@ -120,3 +120,15 @@ def test_ganancias_del_real_cargan(cargar):
     assert j1.friccion_coulomb == pytest.approx(0.2835)
     assert math.isclose(j1.limite_mando, 5.0)
     assert np.isclose(j2.sintonia.eps, 0.2)
+
+
+def test_real_republica_joint_states(cargar):
+    cfg = cargar('real')
+    assert cfg.interfaz['topico_publicar_estado'] == '/joint_states'
+    assert cargar('sim').interfaz['topico_publicar_estado'] == ''
+
+
+def test_republicar_en_un_topico_de_medicion_se_rechaza(cargar):
+    with pytest.raises(C.ErrorConfig, match='topico_publicar_estado'):
+        cargar('real', extra={'interfaz': {
+            'topico_publicar_estado': '/arm_feedback/joint1_deg'}})

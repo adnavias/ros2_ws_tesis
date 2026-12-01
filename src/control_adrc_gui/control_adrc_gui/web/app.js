@@ -788,6 +788,7 @@ const CAMPOS_INTERFAZ = [
   ['patron_topico_estado', 'Patrón tópico de estado (Float64, {n})', 'text'],
   ['unidad_estado', 'Unidad de la medición Float64', 'unidad_estado'],
   ['espera_max_estado', 'Espera máx. entre articulaciones [s] (0 = 1 periodo)', 'num'],
+  ['topico_publicar_estado', 'Re-publicar medición como JointState en ("" = no)', 'text'],
   ['tipo_mando', 'Tipo de mando', 'tipo_mando'],
   ['patron_topico_mando', 'Patrón tópico de mando', 'text'], ['topico_mando_unico', 'Tópico de mando único', 'text'],
   ['topico_imu', 'Tópico IMU', 'text'], ['qos_estado_best_effort', 'QoS best effort (micro-ROS)', 'bool'],
