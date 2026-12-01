@@ -92,6 +92,9 @@ input[type=number] { width: 78px; }
 .btn.primario { background: var(--acento); color: var(--acento-texto); border-color: var(--acento); }
 .btn.advertencia { border-color: var(--aviso); }
 .btn.chico { padding: 3px 8px; font-size: 12px; }
+.btn.motor { min-width: 86px; }
+.btn.motor.encendida { background: var(--ok); color: #fff; border-color: var(--ok); }
+.btn.motor.apagada { border-color: var(--malo); color: var(--malo); }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ---------- pestañas de ganancias ---------- */

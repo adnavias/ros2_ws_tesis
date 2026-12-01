@@ -26,6 +26,10 @@ function toast(msg, error = false) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => { t.className = 'toast'; }, error ? 6000 : 3000);
 }
+async function energizar(n) {
+  const b = $(`en-${n}`); const on = !(b && b.dataset.on);
+  await comando('energizar', { datos: { [n]: on } });
+}
 async function comando(accion, datos = {}, silencio = false) {
   try {
     const r = await fetch('/api/comando', {
@@ -267,7 +271,9 @@ function construir(e) {
   const tm = $('tabla-mover').querySelector('tbody'); tm.innerHTML = '';
   e.nombres.forEach((n) => {
     const obj = numInput(`obj-${n}`, null, 1); obj.placeholder = '—';
-    tm.appendChild(el('tr', {}, [el('td', { text: n }), el('td', { class: 'num', id: `act-${n}` }),
+    const en = boton('—', 'chico motor', () => energizar(n), 'Enciende o apaga el mando de esta articulación (al encender sostiene la postura actual)');
+    en.id = `en-${n}`;
+    tm.appendChild(el('tr', {}, [el('td', { text: n }), el('td', {}, [en]), el('td', { class: 'num', id: `act-${n}` }),
       el('td', {}, [obj]), el('td', {}, [boton('Mover sólo ésta', 'chico', () => moverUna(n))])]));
   });
 
@@ -399,6 +405,13 @@ function actualizar(e) {
   const pred = e.sintonia_predeterminada || 'polos';
   e.nombres.forEach((n, k) => {
     const a = $(`act-${n}`); if (a) a.textContent = fmt(e.posicion_deg[k]) + '°';
+    const b = $(`en-${n}`);
+    if (b && e.energizada && e.energizada.length > k) {
+      const on = !!e.energizada[k];
+      b.textContent = on ? 'Encendida' : 'Apagada';
+      b.classList.toggle('encendida', on); b.classList.toggle('apagada', !on);
+      b.dataset.on = on ? '1' : '';
+    }
     const rp = $(`rs-pos-${n}`); if (rp) rp.textContent = fmt(e.posicion_deg[k]);
     const re = $(`rs-err-${n}`); if (re) re.textContent = fmt(e.error_deg[k], 3);
     const rc = $(`rs-cmd-${n}`);

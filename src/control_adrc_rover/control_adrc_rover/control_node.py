@@ -29,6 +29,8 @@ Interfaces (prefijo ~ = /adrc_simple/):
         /target_joint_states           sensor_msgs/JointState  [rad] (heredado)
         /brazo/paro_emergencia         std_msgs/Bool (true = paro)
         /brazo/interfaz/heartbeat      std_msgs/Empty (modo calibración)
+        /brazo/energizar               std_msgs/String "Joint_2=on",
+                                       "Joint_2=off", "todas=off"
     Tópicos de salida
         mando (según interfaz.tipo_mando), ~/estado (EstadoControl),
         /brazo/paro_emergencia/estado  std_msgs/Bool latched
@@ -87,7 +89,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
                        qos_profile_sensor_data)
 from sensor_msgs.msg import Imu, JointState
-from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray
+from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray, String
 from std_srvs.srv import SetBool, Trigger
 
 from control_adrc_interfaces.action import Autotune as AutotuneAccion
@@ -227,6 +229,9 @@ class NodoControl(NodoBase):
         self.pub_paro.publish(Bool(data=False))
         self.create_subscription(Bool, '/brazo/paro_emergencia',
                                  self._cb_paro_topico, 10,
+                                 callback_group=self.cb_srv)
+        self.create_subscription(String, '/brazo/energizar',
+                                 self._cb_energizar, 10,
                                  callback_group=self.cb_srv)
         srv = [
             (SetBool, '~/habilitar', self._srv_habilitar),
@@ -1187,6 +1192,7 @@ class NodoControl(NodoBase):
         m.sobreimpulso_deg = f(np.degrees(d.sobreimpulso))
         m.saturaciones = [int(x) for x in d.saturaciones]
         m.saturado = [bool(x) for x in d.saturado]
+        m.energizada = [bool(x) for x in d.energizada]
         m.velocidad_pct_defecto = float(ctrl.pct_defecto)
         m.modo_trayectoria = ctrl.modo_tray
         m.duracion_defecto = float(ctrl.duracion_defecto)
@@ -1884,6 +1890,8 @@ class NodoControl(NodoBase):
                 with self.lock:
                     res.exito, res.mensaje = c.fijar_cero()
                 self.version_config += 1
+            elif req.accion == 'energizar':
+                res.exito, res.mensaje = self.energizar(datos)
             elif req.accion == 'reiniciar_ise':
                 with self.lock:
                     c.reiniciar_ise()
@@ -1902,6 +1910,38 @@ class NodoControl(NodoBase):
              self.get_logger().warning)(f'comando/{req.accion}: '
                                         f'{res.mensaje}')
         return res
+
+    def energizar(self, pedidos: dict):
+        """{"Joint_2": true, ...} o {"todas": false}. Devuelve (ok, msg)."""
+        c = self.ctrl
+        if not pedidos:
+            return False, 'Indica qué articulación: {"Joint_2": true}'
+        if 'todas' in pedidos:
+            pedidos = {n: pedidos['todas'] for n in c.nombres}
+        oks, msgs = [], []
+        with self.lock:
+            for nombre, on in pedidos.items():
+                if isinstance(on, str):
+                    on = on.strip().lower() in ('1', 'true', 'on', 'si', 'sí')
+                ok, msg = c.energizar(str(nombre), bool(on))
+                oks.append(ok)
+                msgs.append(msg)
+        return all(oks), '; '.join(msgs)
+
+    def _cb_energizar(self, msg: String) -> None:
+        if self.ctrl is None or not self.activo:
+            return
+        try:
+            pedidos = {}
+            for parte in msg.data.replace(';', ',').split(','):
+                if parte.strip():
+                    nom, val = parte.split('=', 1)
+                    pedidos[nom.strip()] = val
+            ok, texto = self.energizar(pedidos)
+        except ValueError:
+            ok, texto = False, (f'/brazo/energizar: "{msg.data}" debe ser '
+                                f'"Joint_2=on", "Joint_2=off" o "todas=off"')
+        (self.get_logger().info if ok else self.get_logger().warning)(texto)
 
     def detener(self):
         """Frena suave lo que esté en curso (movimiento o prueba)."""
@@ -2132,6 +2172,13 @@ class NodoControl(NodoBase):
                     raise ValueError('Nodo sin configurar')
                 if self.autotune and not self.autotune.terminado:
                     raise ValueError('Ya hay un autotuning en curso')
+                apagadas = [n for n, on in zip(ctrl.nombres, ctrl.energizada)
+                            if not on and n not in [ctrl.nombres[k]
+                                                    for k in ctrl.k_pos]]
+                if apagadas:
+                    raise ValueError(f'Enciende {", ".join(apagadas)} antes '
+                                     f'del autotuning (mueve varias '
+                                     f'articulaciones a sus posturas)')
                 at = Autotune(ctrl, list(req.articulaciones) or None,
                               log=self.get_logger().info)
                 at.iniciar()

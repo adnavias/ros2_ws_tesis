@@ -728,7 +728,34 @@ Si la medición llega más lento, el control lo avisa ("La medición llega a ~50
 
 Para volver a un JointState (otro driver o el traductor): `tipo_estado: "joint_state"` y `topico_estado`. También se cambia desde la interfaz, en la tarjeta de plataforma.
 
-### 14.2 Ganancias del robot real
+### 14.2 Calibración una por una: arrancar con los motores apagados
+
+En `plataformas/real.yaml` viene `lazo.arrancar_apagadas: true`. El control arranca habilitado pero con **todas las articulaciones apagadas**: corriente 0 en J1–J4 y nada al servo J5. La medición sí se lee, así que la postura en la que arranca queda como el cero (0°) del usuario.
+
+Cada articulación se enciende y se apaga por separado:
+
+- **Interfaz web:** botón *Motor* (Encendida/Apagada) de cada articulación, en la tarjeta Mover.
+- **Tópico:**
+  ```bash
+  ros2 topic pub --once /brazo/energizar std_msgs/msg/String "{data: 'Joint_2=on'}"
+  ros2 topic pub --once /brazo/energizar std_msgs/msg/String "{data: 'Joint_2=off'}"
+  ros2 topic pub --once /brazo/energizar std_msgs/msg/String "{data: 'todas=off'}"
+  ```
+- **Servicio:** `~/comando` con `accion: energizar` y `datos: {"Joint_2": true}`.
+
+Qué hace:
+
+- **Al encender**, la articulación se queda donde está. Su referencia es la posición medida y su integrador arranca en la gravedad, así que la corriente sube (con `pendiente_max`) a la necesaria para sostener el peso, sin salto. Sólo se puede encender con el control habilitado y el brazo quieto.
+- **Apagada**, la corriente es 0 y su referencia sigue a la medición, aunque la muevas con la mano. Su masa sigue en el modelo con la postura real, así que las encendidas compensan bien la gravedad.
+- Los objetivos de una articulación apagada **se ignoran**. Si sólo pides apagadas, el movimiento se rechaza.
+- Un **paro** o una **falla** vuelven a apagar todas. Al liberar y habilitar hay que encenderlas otra vez, una por una.
+- El **autotuning** pide que estén encendidas todas las articulaciones con corriente.
+
+**Cuidado:** apagada significa corriente 0. Si el reductor no se sostiene solo, el eslabón cae por su peso. J1 y J4 (sinfín) normalmente no caen; J2 y J3 sí pueden. Arranca con el brazo apoyado o en una postura donde el peso no lo haga caer, y enciende primero J2 y J3. Con el brazo completo y el hombro horizontal (`postura_encendido_urdf` de J2 = −1.5707), J2 necesita unos 6 A sólo para sostener el peso, y su límite es 6.85 A. Si la postura de encendido es otra, corrige `postura_encendido_urdf`, porque con ella el modelo sabe hacia dónde jala la gravedad.
+
+Para arrancar con todo encendido, como antes: `arrancar_apagadas: false`.
+
+### 14.3 Ganancias del robot real
 
 `config/ajustes/principal_real.yaml` es el archivo de ajustes con que corre la Jetson. Se copió de ella el 2026-12-01. Tiene J1 calibrada por autotuning (α = 0.59, armadura = 0.46, fricción = 0.28 A, β = 0.97, ωn = 0.85) y J1 y J2 con encoder incremental. Lo que guardes desde la interfaz en el robot se escribe ahí: súbelo a git para que la laptop y la Jetson tengan lo mismo.
 

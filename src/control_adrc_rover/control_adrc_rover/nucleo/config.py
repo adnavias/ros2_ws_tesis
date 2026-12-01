@@ -346,6 +346,10 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         'margen_corriente_trayectoria': 0.9,
         'incluir_armadura': True,
         'habilitar_al_arrancar': True,
+        # true: todas las articulaciones arrancan con el mando apagado
+        # (corriente cero) y se encienden una por una; un paro o una
+        # falla las vuelve a apagar.
+        'arrancar_apagadas': False,
     },
     'trayectoria': {
         'factor_100pct': 0.5,

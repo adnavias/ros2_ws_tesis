@@ -91,6 +91,7 @@ class Diagnostico:
     sobreimpulso: np.ndarray = field(default_factory=lambda: np.zeros(0))
     wn: np.ndarray = field(default_factory=lambda: np.zeros(0))
     beta: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    energizada: np.ndarray = field(default_factory=lambda: np.zeros(0))
     trayectoria_activa: bool = False
     rampa_gravedad: float = 0.0
     dt: float = 0.0
@@ -249,6 +250,14 @@ class Controlador:
         # --- Estado ---
         self.estado = 'esperando_medicion'
         self.motivo = ''
+        # Encendido por articulación (calibración una por una). Apagada =
+        # corriente cero (el servo no recibe nada), la referencia sigue a
+        # la posición medida y su masa sigue en el modelo con la postura
+        # real. Con lazo.arrancar_apagadas todas arrancan apagadas y el
+        # paro o una falla las vuelven a apagar.
+        self.arrancar_apagadas = bool(cfg.lazo.get('arrancar_apagadas',
+                                                   False))
+        self.energizada = np.full(self.n, not self.arrancar_apagadas)
         self.watchdog = 'ok'
         self.q = np.array([a.posicion_bloqueo for a in self.movibles])
         self.cero = self.q.copy()
@@ -545,6 +554,67 @@ class Controlador:
             v0[self.g_mod] = np.linalg.solve(m_ctrl, g_cal)
         return v0
 
+    # ------------------------------------------------------------------
+    # Encendido por articulación
+    # ------------------------------------------------------------------
+    def _seguir_apagadas(self) -> None:
+        """La referencia de las apagadas es su posición medida (error
+        cero), para que al encenderlas no haya salto."""
+        apag = ~self.energizada
+        if apag.any():
+            self.q_d[apag] = self.q[apag]
+            self.qd_d[apag] = 0.0
+            self.qdd_d[apag] = 0.0
+            self.objetivo[apag] = self.q[apag]
+
+    def _apagar_todas_si_calibrando(self) -> None:
+        if self.arrancar_apagadas and self.energizada.any():
+            self.energizada[:] = False
+            self._evento('Todas las articulaciones quedan apagadas')
+
+    def energizar(self, nombre: str, encender: bool) -> Tuple[bool, str]:
+        """Enciende o apaga el mando de una articulación.
+
+        Al encender, la articulación se queda donde está: su referencia
+        es la posición medida y su integrador arranca en la parte de la
+        gravedad que no da el feedforward, así que la corriente sube
+        (con el límite de pendiente) a la de sostener el peso, sin salto.
+        Sólo con el brazo quieto (sin trayectoria en curso).
+        """
+        if nombre not in self.nombres:
+            return False, (f'"{nombre}" no es una articulación activa '
+                           f'({self.nombres})')
+        k = self.nombres.index(nombre)
+        if bool(self.energizada[k]) == bool(encender):
+            return True, f'{nombre} ya estaba {"encendida" if encender else "apagada"}'
+        if encender:
+            if self.estado != 'habilitado':
+                return False, (f'Control {self.estado}: habilítalo antes de '
+                               f'encender {nombre}')
+            if self.traj.active:
+                return False, 'Espera a que el brazo esté quieto'
+            self._seguir_apagadas()
+            self.q_d[k] = self.q[k]
+            self.objetivo[k] = self.q[k]
+            self.traj.fijar(self.q_d)
+            self.shaper.reiniciar()
+            gk = np.flatnonzero(self.k_gpi == k)
+            if gk.size:
+                g = int(gk[0])
+                v0 = self._v_gravedad() * (1.0 - self.r_grav)
+                self.gpi.s2[g] = 0.0
+                self.gpi.s1[g] = -v0[g] / self.gpi.k0[g]
+            self.energizada[k] = True
+            self._evento(f'{nombre} encendida: sostiene la postura actual '
+                         f'({math.degrees(self.a_usuario(self.q)[k]):.2f}°)')
+            return True, f'{nombre} encendida'
+        if self.traj.active:
+            return False, 'Espera a que el brazo esté quieto (o Detener)'
+        self.energizada[k] = False
+        self._seguir_apagadas()
+        self._evento(f'{nombre} apagada (corriente cero)')
+        return True, f'{nombre} apagada'
+
     def _sostener_aqui(self, motivo: str) -> None:
         """Aborta el movimiento y sostiene la postura medida actual.
 
@@ -576,6 +646,7 @@ class Controlador:
             self._evento(f'PARO DE EMERGENCIA: {motivo}')
         self.estado = 'paro'
         self.motivo = motivo
+        self._apagar_todas_si_calibrando()
         self.traj.fijar(self.q_d)
         self.objetivo = self.q_d.copy()
         self._mov = None
@@ -595,6 +666,7 @@ class Controlador:
             self._evento(f'FALLA: {motivo} -> corriente cero')
         self.estado = 'falla'
         self.motivo = motivo
+        self._apagar_todas_si_calibrando()
         self.traj.fijar(self.q)
         self._mov = None
 
@@ -623,7 +695,14 @@ class Controlador:
         if self.estado != 'habilitado':
             return False, f'Control {self.estado}: objetivo ignorado', None
         t = self.t_med if t is None else t
-        objetivo_usr = np.asarray(objetivo_usr, dtype=float)
+        objetivo_usr = np.array(objetivo_usr, dtype=float)
+        pedidas_apagadas = [self.nombres[k] for k in range(self.n)
+                            if not self.energizada[k]
+                            and not np.isnan(objetivo_usr[k])]
+        objetivo_usr[~self.energizada] = np.nan
+        if pedidas_apagadas and np.isnan(objetivo_usr).all():
+            return False, (f'{", ".join(pedidas_apagadas)} apagada(s): '
+                           f'enciéndela(s) antes de moverla(s)'), None
         actual_usr = self.a_usuario(self.objetivo)
         objetivo_usr = np.where(np.isnan(objetivo_usr), actual_usr,
                                 objetivo_usr)
@@ -815,6 +894,7 @@ class Controlador:
                                 np.zeros(self.n))
         self.q_d, self.qd_d, self.qdd_d = self.shaper.aplicar(t, q_c, qd_c,
                                                               qdd_c)
+        self._seguir_apagadas()
         if self.estado != 'habilitado':
             return self._mando_abierto(t)
         e = np.zeros(self.n)
@@ -884,6 +964,8 @@ class Controlador:
                                       self.hi[kg], self.margen[kg],
                                       self.k_pared[kg], self.d_pared[kg])
 
+        apag = ~self.energizada[kg]
+        v = np.where(apag, 0.0, v)                 # apagadas: sin mando
         tau = np.zeros(len(kg))
         m_diag = self.beta * self.j_const          # para anti-windup
         sel = self.g_mod
@@ -915,7 +997,7 @@ class Controlador:
             comp = self.fc * np.tanh(self.qd_d[kg] / 0.02)
         else:
             comp = self.fc * np.tanh(self.fc_gain * cmd_core)
-        cmd_libre = cmd_core + comp
+        cmd_libre = np.where(apag, 0.0, cmd_core + comp)
         cmd = np.clip(cmd_libre, self.limite_inf * self.factor_limite,
                       self.limite * self.factor_limite)
         if self.limitar_pendiente:
@@ -929,6 +1011,9 @@ class Controlador:
             dv = (cmd - cmd_libre) * k / np.maximum(m_diag, 1e-9)
             self.gpi.integrar(s2_dot, dt, None, np.where(self.saturado, dv,
                                                          0.0))
+        if apag.any():
+            self.gpi.s1[apag] = 0.0
+            self.gpi.s2[apag] = 0.0
         self._ultimo = {'e': e, 'v': v, 'cmd_core': cmd_core, 'comp': comp,
                         'cmd': cmd, 'tau': tau}
         return cmd
@@ -942,7 +1027,7 @@ class Controlador:
             raw = self.signo[kp] * (self.q_d[kp] - self.offset[kp])
             valores[kp] = np.where(self.unidad_deg[kp], np.degrees(raw), raw)
         publicar = np.ones(self.n, dtype=bool)
-        publicar[kp] = self.pos_publicar[kp]
+        publicar[kp] = self.pos_publicar[kp] & self.energizada[kp]
         self.ultimo_mando = valores
         return Mando(valores, publicar,
                      [a.mando for a in self.movibles])
@@ -1090,6 +1175,7 @@ class Controlador:
         d.wn[self.k_gpi] = self.gpi.wn()
         d.beta = np.full(n, np.nan)
         d.beta[self.k_gpi] = self.beta
+        d.energizada = self.energizada.copy()
         d.trayectoria_activa = bool(self.traj.active)
         d.rampa_gravedad = self.r_grav
         return d

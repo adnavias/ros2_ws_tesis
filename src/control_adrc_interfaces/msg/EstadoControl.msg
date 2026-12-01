@@ -49,6 +49,7 @@ float64[] friccion_coulomb
 float64[] sobreimpulso_deg   # del último movimiento
 uint32[] saturaciones        # contador
 bool[] saturado              # en este instante
+bool[] energizada            # mando encendido (calibración una por una)
 
 float64 velocidad_pct_defecto
 string modo_trayectoria      # velocidad | tiempo

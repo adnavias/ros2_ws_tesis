@@ -111,6 +111,11 @@ articulaciones:
     unidad_posicion: "rad"
 
 lazo:
+  # Calibración una por una: todas arrancan con el mando APAGADO (corriente
+  # cero) y se encienden desde la interfaz (botón Motor en Mover) o con
+  #   ros2 topic pub --once /brazo/energizar std_msgs/msg/String "{data: 'Joint_1=on'}"
+  # Un paro o una falla las vuelve a apagar. false = todas encendidas.
+  arrancar_apagadas: true
   frecuencia_control: 200.0
   incluir_armadura: true      # el robot real sí tiene la inercia de los rotores
   feedforward_gravedad: true

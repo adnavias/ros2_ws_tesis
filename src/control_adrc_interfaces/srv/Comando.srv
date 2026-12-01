@@ -2,6 +2,9 @@
 #   accion = "detener"        frena suave la trayectoria y se queda donde para
 #   accion = "fijar_cero"     la postura actual pasa a ser el cero (Set 0)
 #   accion = "reiniciar_ise"  pone en cero la integral del error cuadrático
+#   accion = "energizar"      enciende/apaga el mando de articulaciones;
+#                             datos: {"Joint_2": true, "Joint_3": false}
+#                             o {"todas": false}
 #   accion = "probar"         secuencia de prueba de seguimiento; datos (JSON,
 #                             todos opcionales): {"velocidad_pct": 30,
 #                             "puntos": 5, "espera_s": 5, "amplitud_deg": 20,

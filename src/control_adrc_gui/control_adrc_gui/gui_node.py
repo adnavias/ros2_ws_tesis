@@ -244,6 +244,7 @@ class NodoGui(Node):
             'sobreimpulso_deg': list(m.sobreimpulso_deg),
             'saturaciones': list(m.saturaciones),
             'saturado': list(m.saturado),
+            'energizada': list(getattr(m, 'energizada', [])),
             'velocidad_pct_defecto': m.velocidad_pct_defecto,
             'modo_trayectoria': m.modo_trayectoria,
             'duracion_defecto': m.duracion_defecto,
@@ -357,7 +358,8 @@ class NodoGui(Node):
             r = self._llamar('comando', Comando.Request(accion='detener',
                                                         datos='{}'))
             return r.exito, r.mensaje, {}
-        if accion in ('fijar_cero', 'reiniciar_ise', 'probar', 'analizar'):
+        if accion in ('fijar_cero', 'reiniciar_ise', 'probar', 'analizar',
+                      'energizar'):
             r = self._llamar('comando', Comando.Request(
                 accion=accion, datos=json.dumps(d.get('datos') or {})),
                 10.0)
