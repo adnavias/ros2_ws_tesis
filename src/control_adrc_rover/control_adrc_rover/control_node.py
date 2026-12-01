@@ -10,7 +10,8 @@ así que funciona igual que antes sin ninguna interfaz:
     ros2 launch control_adrc_rover brazo.launch.py sim:=true
 
 Hilos. Se usa un MultiThreadedExecutor con grupos de callbacks separados:
-    - medición + lazo (exclusivo): cada JointState ejecuta un paso,
+    - medición + lazo (exclusivo): cada JointState (o cada juego completo
+      de Float64 por articulación) ejecuta un paso,
     - watchdog (exclusivo, 100 Hz): medición perdida y heartbeat,
     - servicios, acciones, objetivos y parámetros (reentrante): el
       replaneo y el autotuning nunca bloquean el lazo.
@@ -18,6 +19,10 @@ Hilos. Se usa un MultiThreadedExecutor con grupos de callbacks separados:
 Interfaces (prefijo ~ = /adrc_simple/):
     Tópicos de entrada
         <interfaz.topico_estado>       sensor_msgs/JointState  medición [rad]
+          o, con interfaz.tipo_estado float64_por_articulacion,
+        <interfaz.patron_topico_estado> std_msgs/Float64 por articulación
+          (p. ej. /arm_feedback/joint1_deg [°] del robot real; sustituye al
+          nodo arm_feedback_translator)
         /brazo/objetivo_deg            std_msgs/Float64MultiArray [°] (+ %)
         /brazo/objetivo_nombres_deg    sensor_msgs/JointState  nombres + [°]
                                        (velocity[0] opcional = %)
@@ -96,6 +101,7 @@ from control_adrc_rover.nucleo.controlador import Controlador
 from control_adrc_rover.nucleo.gpi import (MODOS_SINTONIA, Sintonia,
                                            analizar_robustez)
 from control_adrc_rover.nucleo.shaper import estimar_modo
+from control_adrc_rover.nucleo.sincronizador import SincronizadorEstado
 from control_adrc_rover.rutas import ruta_ajustes, ruta_capa
 
 try:  # rclpy de Humble trae lifecycle; si no, se emula con un Node normal
@@ -125,7 +131,9 @@ CAMPOS_ARTICULACION = tuple(RANGOS)
 # Lo que se puede editar de la plataforma desde la interfaz (se guarda en
 # el archivo de ajustes de esa plataforma y se aplica al reiniciar).
 EDITABLE_INTERFAZ = {
-    'topico_estado': str, 'qos_estado_best_effort': bool,
+    'tipo_estado': str, 'topico_estado': str,
+    'patron_topico_estado': str, 'unidad_estado': str,
+    'espera_max_estado': float, 'qos_estado_best_effort': bool,
     'tipo_mando': str, 'patron_topico_mando': str,
     'topico_mando_unico': str, 'topico_imu': str,
     'usar_stamp_medicion': bool,
@@ -193,6 +201,13 @@ class NodoControl(NodoBase):
         self._param_dinamicos: List[str] = []
         self._idx_estado: Optional[np.ndarray] = None
         self._nombres_msg: Optional[tuple] = None
+        # Medición por Float64 de cada articulación (tipo_estado
+        # float64_por_articulacion)
+        self._sinc: Optional[SincronizadorEstado] = None
+        self._topicos_estado: List[str] = []
+        self._escala_estado = 1.0
+        self._faltan_reportadas: set = set()
+        self._aviso_periodo = 0.0
         self._n_diag = 1
         self._k_paso = 0
         self._imu: deque = deque(maxlen=4000)
@@ -316,7 +331,7 @@ class NodoControl(NodoBase):
         self.activo = True
         self.get_logger().info(
             f'Activo a {self.cfg.lazo["frecuencia_control"]:.0f} Hz; esperando '
-            f'medición en {self.cfg.interfaz["topico_estado"]}')
+            f'medición en {self._descripcion_estado()}')
         return (super().on_activate(state) if HAY_LIFECYCLE
                 else TransitionCallbackReturn.SUCCESS)
 
@@ -372,9 +387,34 @@ class NodoControl(NodoBase):
         r = self._recursos
         qos = (qos_profile_sensor_data if itf['qos_estado_best_effort']
                else QoSProfile(depth=10))
-        r.append(self.create_subscription(
-            JointState, itf['topico_estado'], self._cb_estado, qos,
-            callback_group=self.cb_lazo))
+        self._sinc = None
+        self._topicos_estado = []
+        self._faltan_reportadas = set()
+        if itf['tipo_estado'] == 'float64_por_articulacion':
+            # Un Float64 por articulación medida (sustituye al nodo
+            # arm_feedback_translator): se juntan aquí, sin re-publicar.
+            f_ctrl = float(cfg.lazo['frecuencia_control'])
+            espera = float(itf['espera_max_estado']) or 1.0 / f_ctrl
+            edad_max = max(float(cfg.seguridad['watchdog_congelar']),
+                           2.0 / f_ctrl)
+            self._sinc = SincronizadorEstado(len(ctrl.k_med), espera,
+                                             edad_max)
+            self._escala_estado = (math.pi / 180.0 if
+                                   itf['unidad_estado'] == 'deg' else 1.0)
+            for j, k in enumerate(ctrl.k_med):
+                a_cfg = cfg.articulacion(ctrl.movibles[k].nombre)
+                topico = cfgmod.topico_estado_de(cfg, a_cfg)
+                self._topicos_estado.append(topico)
+                r.append(self.create_subscription(
+                    Float64, topico,
+                    lambda msg, j=j: self._cb_estado_float(j, msg), qos,
+                    callback_group=self.cb_lazo))
+            r.append(self.create_timer(1.0 / f_ctrl, self._cb_sincronizar,
+                                       callback_group=self.cb_lazo))
+        else:
+            r.append(self.create_subscription(
+                JointState, itf['topico_estado'], self._cb_estado, qos,
+                callback_group=self.cb_lazo))
         if itf.get('topico_objetivo_deg'):
             r.append(self.create_subscription(
                 Float64MultiArray, itf['topico_objetivo_deg'],
@@ -434,7 +474,7 @@ class NodoControl(NodoBase):
         self._n_diag = max(1, int(round(f_ctrl / float(diag['frecuencia']))))
         self.periodo_log = float(diag['periodo_log'])
         self.get_logger().info(
-            f'Interfaz: estado <- {itf["topico_estado"]} | mando '
+            f'Interfaz: estado <- {self._descripcion_estado()} | mando '
             f'({self.tipo_mando}) -> {destinos} | objetivos <- '
             f'{itf.get("topico_objetivo_deg")} [°], '
             f'{itf.get("topico_objetivo_nombres_deg")} [nombres, °], '
@@ -892,8 +932,13 @@ class NodoControl(NodoBase):
         if len(msg.position) < len(nombres):
             return
         raw = np.asarray(msg.position, dtype=float)[self._idx_estado]
-        t = self._tiempo_medicion(msg)
-        ahora = time.monotonic()
+        self._paso_medicion(raw, self._tiempo_medicion(msg), time.monotonic())
+
+    def _paso_medicion(self, raw: np.ndarray, t: float, t_rx: float) -> None:
+        """Un paso del lazo con la medición `raw` (orden k_med, unidades de
+        la convención del driver, ya en rad) tomada en el tiempo t.
+        `t_rx`: llegada (reloj monótono) que vigila el watchdog."""
+        ctrl = self.ctrl
         with self.lock:
             if ctrl.t_med is not None and t < ctrl.t_med - 1.0:
                 self.get_logger().warning('El tiempo de la medición retrocedió '
@@ -901,7 +946,7 @@ class NodoControl(NodoBase):
                                           'reinicia el reloj del lazo')
                 ctrl.t_med = None
                 ctrl.t_prev = None
-            self.t_rx = ahora
+            self.t_rx = t_rx
             if not ctrl.medir(raw, t):
                 return
             mando = ctrl.paso(t)
@@ -912,6 +957,70 @@ class NodoControl(NodoBase):
         if self._k_paso % self._n_diag == 0:
             self._revisar_sintonias()
         self._log_periodico()
+
+    # --- medición por Float64 de cada articulación ---------------------
+    def _descripcion_estado(self) -> str:
+        itf = self.cfg.interfaz
+        if itf['tipo_estado'] == 'float64_por_articulacion':
+            return (f'{self._topicos_estado or itf["patron_topico_estado"]} '
+                    f'(Float64 [{itf["unidad_estado"]}])')
+        return f'{itf["topico_estado"]} (JointState [rad])'
+
+    def _cb_estado_float(self, j: int, msg: Float64) -> None:
+        """Muestra de una articulación; con todas nuevas, un paso."""
+        sinc = self._sinc
+        if not self.activo or self.ctrl is None or sinc is None:
+            return
+        ahora = time.monotonic()
+        if sinc.recibir(j, msg.data * self._escala_estado, ahora):
+            self._paso_float(ahora)
+
+    def _cb_sincronizar(self) -> None:
+        """Si alguna articulación se atrasa, ejecuta el paso con el último
+        valor de las demás (si no están viejas) y avisa de las que no
+        llegan (como hacía arm_feedback_translator)."""
+        sinc = self._sinc
+        if not self.activo or self.ctrl is None or sinc is None:
+            return
+        ahora = time.monotonic()
+        if sinc.vencido(ahora):
+            self._paso_float(ahora)
+        faltan = set(sinc.faltantes(ahora))
+        if faltan != self._faltan_reportadas:
+            nombre = lambda j: (  # noqa: E731
+                f'{self.ctrl.movibles[self.ctrl.k_med[j]].nombre} '
+                f'({self._topicos_estado[j]})')
+            perdidas = sorted(faltan - self._faltan_reportadas)
+            vueltas = sorted(self._faltan_reportadas - faltan)
+            if perdidas:
+                self.get_logger().warning(
+                    'Medición no detectada: '
+                    + ', '.join(nombre(j) for j in perdidas)
+                    + '. No se ejecuta el lazo con ella (el watchdog '
+                      'decide congelar o quitar la corriente).')
+            if vueltas:
+                self.get_logger().info(
+                    'Medición detectada de nuevo: '
+                    + ', '.join(nombre(j) for j in vueltas))
+            self._faltan_reportadas = faltan
+
+    def _paso_float(self, ahora: float) -> None:
+        sinc = self._sinc
+        raw = sinc.tomar(ahora)
+        t = self.get_clock().now().nanoseconds * 1e-9
+        t_rx = sinc.t_mas_viejo()
+        self._paso_medicion(raw, t, ahora if t_rx is None else t_rx)
+        # Aviso si la medición llega más lento que el lazo: el dt se recorta
+        # a 3 periodos nominales y el watchdog dispararía.
+        per, dt_nom = sinc.periodo_medio, self.ctrl.dt_nominal
+        if per is not None and per > 1.5 * dt_nom and \
+                ahora - self._aviso_periodo > 10.0:
+            self._aviso_periodo = ahora
+            self.get_logger().warning(
+                f'La medición llega a ~{1.0 / per:.0f} Hz pero '
+                f'lazo.frecuencia_control = {1.0 / dt_nom:.0f} Hz. Pon '
+                f'frecuencia_control igual a la de la medición (y revisa '
+                f'seguridad.watchdog_congelar >= 3 periodos).')
 
     def _revisar_sintonias(self) -> None:
         """Si el supervisor, el autotuning o un cambio de modo movieron la
@@ -1443,6 +1552,8 @@ class NodoControl(NodoBase):
                      medida=a.medida)
                 for a in cfg.articulaciones],
             'opciones': {'tipo_mando': list(cfgmod.TIPOS_MANDO_ROS),
+                         'tipo_estado': list(cfgmod.TIPOS_ESTADO_ROS),
+                         'unidad_estado': ['rad', 'deg'],
                          'encoder': ['incremental', 'absoluto'],
                          'unidad_posicion': ['rad', 'deg']},
             'limites': self._info_limites(),

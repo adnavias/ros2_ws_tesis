@@ -16,7 +16,16 @@
 plataforma: real
 
 interfaz:
-  topico_estado: "/joint_states"
+  # Medición: el robot publica la posición de cada articulación en su
+  # propio std_msgs/Float64, en GRADOS: /arm_feedback/joint1_deg ...
+  # joint5_deg. El control los lee directo (ya no hace falta el nodo
+  # arm_feedback_translator ni /arm_feedbacks). Para volver a un
+  # JointState: tipo_estado "joint_state" y topico_estado.
+  tipo_estado: "float64_por_articulacion"
+  patron_topico_estado: "/arm_feedback/joint{n}_deg"   # {n} = 1..5
+  unidad_estado: "deg"
+  espera_max_estado: 0.0                         # 0 = 1 periodo del lazo
+  topico_estado: "/joint_states"                 # sólo con tipo_estado joint_state
   qos_estado_best_effort: false
   tipo_mando: "float64_por_articulacion"
   # Cada articulación tiene su tópico (topico_mando, abajo); este patrón

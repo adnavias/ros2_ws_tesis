@@ -61,6 +61,12 @@ ENCODERS = ('incremental', 'absoluto')
 MODOS_TRAYECTORIA = ('velocidad', 'tiempo')
 TIPOS_MANDO_ROS = ('float64_por_articulacion', 'float64_multiarray',
                    'joint_state')
+# Cómo llega la medición:
+#   joint_state              -> un sensor_msgs/JointState en topico_estado
+#   float64_por_articulacion -> un std_msgs/Float64 por articulación
+#                               (patron_topico_estado), p. ej. los
+#                               /arm_feedback/jointN_deg del robot real
+TIPOS_ESTADO_ROS = ('joint_state', 'float64_por_articulacion')
 SHAPERS = ('ninguno', 'zv', 'zvd', 'ei')
 PAROS = ('sin_corriente', 'congelar')
 REFERENCIAS = ('relativa_arranque', 'urdf')
@@ -303,7 +309,16 @@ DEFAULTS_ARTICULACION: Dict[str, Any] = {
 
 DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
     'interfaz': {
+        'tipo_estado': 'joint_state',
         'topico_estado': '/joint_states',
+        # Sólo con tipo_estado float64_por_articulacion. {n} = número de la
+        # articulación en el perfil (1, 2, ...); {articulacion} =
+        # nombre_en_estado. Una articulación puede traer su `topico_estado`.
+        'patron_topico_estado': '/arm_feedback/joint{n}_deg',
+        'unidad_estado': 'deg',          # rad | deg (sólo Float64)
+        # [s] tras la primera muestra nueva, cuánto se espera a las demás
+        # antes de ejecutar el paso con las que haya (0 = 1 periodo).
+        'espera_max_estado': 0.0,
         'qos_estado_best_effort': False,
         'tipo_mando': 'float64_por_articulacion',
         'patron_topico_mando': '/brazo/{articulacion}/cmd_actuador',
@@ -649,6 +664,22 @@ def _construir_articulacion(nom: str, idx: int, d: dict,
     return art
 
 
+def topico_estado_de(cfg: 'ConfigBrazo', a: Articulacion) -> str:
+    """Tópico Float64 de la medición de `a` (tipo_estado
+    float64_por_articulacion): el `topico_estado` propio de la articulación
+    o el patrón de la interfaz con {n} (1, 2, ...) y {articulacion}."""
+    propio = ((cfg.crudo.get('articulaciones') or {}).get(a.nombre) or {}
+              ).get('topico_estado')
+    if propio:
+        return str(propio)
+    try:
+        return str(cfg.interfaz['patron_topico_estado']).format(
+            n=a.indice + 1, articulacion=a.nombre_en_estado)
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ErrorConfig(f'interfaz.patron_topico_estado: sólo admite '
+                          f'{{n}} y {{articulacion}} ({exc})') from None
+
+
 def validar(cfg: ConfigBrazo) -> None:
     """Revisa rangos y coherencia; lanza ErrorConfig con mensaje claro."""
     for a in cfg.articulaciones:
@@ -691,6 +722,26 @@ def validar(cfg: ConfigBrazo) -> None:
                                   f'la frecuencia.') from None
     _elegir(cfg.interfaz['tipo_mando'], TIPOS_MANDO_ROS, 'tipo_mando',
             'interfaz')
+    _elegir(cfg.interfaz['tipo_estado'], TIPOS_ESTADO_ROS, 'tipo_estado',
+            'interfaz')
+    _elegir(cfg.interfaz['unidad_estado'], ('rad', 'deg'), 'unidad_estado',
+            'interfaz')
+    if _num(cfg.interfaz['espera_max_estado'], 'espera_max_estado',
+            'interfaz') < 0.0:
+        raise ErrorConfig('interfaz.espera_max_estado debe ser >= 0')
+    if cfg.interfaz['tipo_estado'] == 'float64_por_articulacion':
+        vistos: Dict[str, str] = {}
+        for a in cfg.articulaciones:
+            if not a.requiere_medicion:
+                continue
+            t = topico_estado_de(cfg, a)
+            if t in vistos:
+                raise ErrorConfig(
+                    f'interfaz: {a.nombre} y {vistos[t]} leerían el mismo '
+                    f'tópico de estado "{t}". Usa {{n}} o {{articulacion}} '
+                    f'en patron_topico_estado o da a cada una su '
+                    f'`topico_estado`.')
+            vistos[t] = a.nombre
     _elegir(cfg.shaper['tipo'], SHAPERS, 'tipo', 'shaper')
     _elegir(cfg.seguridad['paro_accion'], PAROS, 'paro_accion', 'seguridad')
     _elegir(cfg.seguridad['accion_error'], ('sostener', 'sin_corriente'),

@@ -358,7 +358,8 @@ Prefijo `~` = `/adrc_simple/`.
 
 | Tópico | Tipo | Unidades |
 |---|---|---|
-| `interfaz.topico_estado` (sim: `/world/empty/model/mi_rover/joint_state`) | sensor_msgs/JointState | rad |
+| `interfaz.topico_estado` (sim: `/world/empty/model/mi_rover/joint_state`), con `tipo_estado: joint_state` | sensor_msgs/JointState | rad |
+| `interfaz.patron_topico_estado` (real: `/arm_feedback/joint1_deg` … `joint4_deg`), con `tipo_estado: float64_por_articulacion` | std_msgs/Float64, uno por articulación | `unidad_estado` (real: °) |
 | `/brazo/objetivo_deg` | std_msgs/Float64MultiArray | ° (+ %) |
 | `/brazo/objetivo_nombres_deg` | sensor_msgs/JointState | ° (velocity[0] = %) |
 | `/target_joint_states` | sensor_msgs/JointState | rad |
@@ -667,7 +668,7 @@ ros2 topic echo --once <tópico>
 
 3. Editar `config/plataformas/real.yaml`, sólo las líneas `# <-- AJUSTAR`: tópicos, QoS, `tipo_mando`, nombres, `signo`, `unidad_posicion` del servo y el tipo de encoder de cada articulación.
 4. Revisar en `config/brazos/principal.yaml` las `postura_encendido_urdf` (postura física al encender).
-5. Verificar la frecuencia de la medición: `ros2 topic hz <topico_estado>` (≈ 200 Hz).
+5. Verificar la frecuencia de la medición: `ros2 topic hz /arm_feedback/joint1_deg` y poner `lazo.frecuencia_control` igual (sección 14.1).
 6. Lanzar:
 
 ```bash
@@ -685,6 +686,41 @@ ros2 launch control_adrc_rover real.launch.py montadas:=1
 Objetivo de prueba: `{data: [10.0, 5.0]}` (un ángulo + 5 %) o desde la interfaz "Mover sólo ésta". Con J1 y J2: `montadas:=2`.
 
 Antes de la primera prueba, revisa la sección 19.
+
+### 14.1 Medición del robot real: `/arm_feedback/jointN_deg` (sin traductor)
+
+El robot publica la posición de cada articulación en su propio `std_msgs/Float64`, en grados (`/arm_feedback/joint1_deg` … `joint5_deg`). Antes un nodo aparte, `arm_feedback_translator`, los juntaba en un JointState a 50 Hz fijos (`/arm_feedbacks`). Ahora el control los lee directo:
+
+```yaml
+interfaz:
+  tipo_estado: "float64_por_articulacion"
+  patron_topico_estado: "/arm_feedback/joint{n}_deg"   # {n} = 1..5, o {articulacion}
+  unidad_estado: "deg"
+  espera_max_estado: 0.0     # 0 = 1 periodo del lazo
+```
+
+Una articulación puede tener su propio tópico con `articulaciones.<J>.topico_estado`. Sólo se suscribe a las articulaciones activas y medidas (con `montadas:=2`, sólo J1 y J2). **Ya no hay que lanzar `arm_feedback_translator`**; si sigue corriendo no estorba, pero sobra.
+
+Cómo junta las muestras:
+
+- El paso del lazo se ejecuta **en cuanto llega una muestra nueva de todas** las articulaciones medidas. No hay temporizador intermedio, así que no se añade retardo ni se repiten muestras (el traductor añadía hasta 20 ms y re-publicaba valores viejos).
+- Si una se atrasa, se espera `espera_max_estado` y se usa el último valor de las demás, siempre que ninguna sea más vieja que `seguridad.watchdog_congelar`.
+- Si una articulación **no llega**, el traductor la publicaba como 0.0: el cero se fijaba mal y el control veía un salto. Ahora no se ejecuta el lazo con ella. Se avisa ("Medición no detectada: Joint_2 …") y el watchdog congela y, tras `watchdog_quitar`, quita la corriente. Cuando vuelve, se avisa y hay que "Habilitar".
+- La hora del paso es la de llegada (Float64 no trae stamp).
+
+**Frecuencia.** `lazo.frecuencia_control` debe ser la frecuencia real de la medición. Compruébala con:
+
+```bash
+ros2 topic hz /arm_feedback/joint1_deg
+```
+
+Si la medición llega más lento, el control lo avisa ("La medición llega a ~50 Hz pero lazo.frecuencia_control = 200 Hz…"). En ese caso, en `plataformas/real.yaml`, pon por ejemplo `lazo.frecuencia_control: 50.0` y `seguridad.watchdog_congelar: 0.08` / `watchdog_quitar: 0.25` (3–5 periodos). A 50 Hz el polo más rápido debe cumplir |λ| ≤ 25 rad/s; con ε = 0.25, ωn ≤ 6.
+
+Para volver a un JointState (otro driver o el traductor): `tipo_estado: "joint_state"` y `topico_estado`. También se cambia desde la interfaz, en la tarjeta de plataforma.
+
+### 14.2 Ganancias del robot real
+
+`config/ajustes/principal_real.yaml` es el archivo de ajustes con que corre la Jetson. Se copió de ella el 2026-12-01. Tiene J1 calibrada por autotuning (α = 0.59, armadura = 0.46, fricción = 0.28 A, β = 0.97, ωn = 0.85) y J1 y J2 con encoder incremental. Lo que guardes desde la interfaz en el robot se escribe ahí: súbelo a git para que la laptop y la Jetson tengan lo mismo.
 
 ## 15. Autotuning y supervisor
 

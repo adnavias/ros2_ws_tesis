@@ -783,7 +783,12 @@ async function aplicarErrorMax() {
 
 // --- plataforma
 const CAMPOS_INTERFAZ = [
-  ['topico_estado', 'Tópico de estado', 'text'], ['tipo_mando', 'Tipo de mando', 'tipo_mando'],
+  ['tipo_estado', 'Tipo de medición', 'tipo_estado'],
+  ['topico_estado', 'Tópico de estado (JointState)', 'text'],
+  ['patron_topico_estado', 'Patrón tópico de estado (Float64, {n})', 'text'],
+  ['unidad_estado', 'Unidad de la medición Float64', 'unidad_estado'],
+  ['espera_max_estado', 'Espera máx. entre articulaciones [s] (0 = 1 periodo)', 'num'],
+  ['tipo_mando', 'Tipo de mando', 'tipo_mando'],
   ['patron_topico_mando', 'Patrón tópico de mando', 'text'], ['topico_mando_unico', 'Tópico de mando único', 'text'],
   ['topico_imu', 'Tópico IMU', 'text'], ['qos_estado_best_effort', 'QoS best effort (micro-ROS)', 'bool'],
   ['usar_stamp_medicion', 'Usar stamp de la medición', 'bool'],
@@ -813,8 +818,8 @@ function pintarPlataforma(cfg, forzar = false) {
   if (platEditada() && !forzar) return;          // no pisar lo que se está editando
   const fi = $('plat-interfaz'); fi.innerHTML = '';
   for (const [k, txt, tipo] of CAMPOS_INTERFAZ) {
-    const ops = tipo === 'tipo_mando' ? cfg.opciones.tipo_mando : null;
-    const i = campoPlat(`pi-${k}`, tipo === 'tipo_mando' ? 'text' : tipo, cfg.interfaz[k], ops);
+    const ops = cfg.opciones[tipo] || null;   // listas: tipo_mando, tipo_estado, unidad_estado
+    const i = campoPlat(`pi-${k}`, ops ? 'text' : tipo, cfg.interfaz[k], ops);
     fi.appendChild(tipo === 'bool' ? el('label', { class: 'chk' }, [i, txt]) : el('label', {}, [txt, i]));
   }
   const tb = $('tabla-plataforma').querySelector('tbody'); tb.innerHTML = '';
