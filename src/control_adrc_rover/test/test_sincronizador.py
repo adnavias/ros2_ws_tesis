@@ -114,12 +114,12 @@ def test_ganancias_del_real_cargan(cargar):
     cfg = cargar('real', extra=aj)
     j1, j2 = cfg.articulacion('Joint_1'), cfg.articulacion('Joint_2')
     assert j1.encoder == j2.encoder == 'incremental'
-    assert j1.sintonia.wn == pytest.approx(0.85)
+    assert j1.sintonia.wn == pytest.approx(8.0)
     assert (j1.alfa, j1.beta) == pytest.approx((0.5925, 0.9745))
     assert j1.armadura == pytest.approx(0.4605)
     assert j1.friccion_coulomb == pytest.approx(0.2835)
     assert math.isclose(j1.limite_mando, 5.0)
-    assert np.isclose(j2.sintonia.eps, 0.2)
+    assert np.isclose(j2.sintonia.eps, 0.25)
 
 
 def test_real_republica_joint_states(cargar):

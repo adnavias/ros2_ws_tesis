@@ -350,6 +350,8 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         # (corriente cero) y se encienden una por una; un paro o una
         # falla las vuelve a apagar.
         'arrancar_apagadas': False,
+        # C(q, q*') q*' en el feedforward (movimientos rápidos)
+        'feedforward_coriolis': True,
     },
     'trayectoria': {
         'factor_100pct': 0.5,
@@ -364,7 +366,26 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         # articulación que más se mueve. 0 = automática (la menor de las
         # velocidades máximas de las articulaciones activas).
         'velocidad_movimiento': 0.0,
-        'generar': True,              # false = escalón (sin trayectoria)
+        'generar': True,              # false = sin polinomio: ver abajo
+        # Con generar: false, cómo entra el objetivo:
+        #   td      -> diferenciador de seguimiento de Han (ADRC): el escalón
+        #              o la señal se siguen en tiempo mínimo, sin
+        #              sobreimpulso, con |q*''| <= a_max y |q*'| <= v
+        #   ninguno -> escalón crudo al lazo (sólo para pruebas: se pasa)
+        'filtro_escalon': 'td',
+        'td_h0': 0.02,                # [s] factor de filtrado del TD
+        # Con generar: true, si los objetivos llegan en FLUJO (cada
+        # <= intervalo_flujo s, p. ej. una función que mandas en vivo) se
+        # siguen con el TD (con la velocidad estimada de la señal); un
+        # objetivo aislado (escalón) usa el polinomio. false = siempre
+        # polinomio.
+        'td_en_flujo': True,
+        'intervalo_flujo': 0.25,      # [s]
+        # tope de aceleración del TD según la corriente que sobra en la
+        # postura: margen·I_lím·K - f_g·|g| (modelo nominal por defecto)
+        'td_margen_corriente': 0.95,
+        'td_factor_inercia': 1.0,
+        'td_factor_gravedad': 1.0,
     },
     'seguridad': {
         'watchdog_congelar': 0.02,

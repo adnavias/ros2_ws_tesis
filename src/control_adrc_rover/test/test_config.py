@@ -23,8 +23,10 @@ def test_real_como_el_brazo_real(cargar):
     assert all(a.encoder == 'absoluto' for a in cfg.articulaciones)
     j1, j2 = cfg.articulacion('Joint_1'), cfg.articulacion('Joint_2')
     assert j1.signo == -1.0 and j1.limite_mando == pytest.approx(5.0)
-    assert j1.sintonia.modo == 'zeta' and j1.sintonia.wn == 0.5
-    assert j2.sintonia.eps == pytest.approx(0.2)
+    # 2026-12-02: polos reales (zeta 1), wn 8, eps 0.25 en todas
+    assert j1.sintonia.modo == 'zeta' and j1.sintonia.wn == 8.0
+    assert j1.sintonia.zeta == 1.0 and j2.sintonia.eps == pytest.approx(0.25)
+    assert cfg.lazo['modelo_friccion'] == 'velocidad'
     assert j2.limite_mando * j2.k_tau <= 27.0 + 1e-6
     assert cfg.crudo['articulaciones']['Joint_2']['topico_mando'] == \
         '/arm_teleop/joint2/current'

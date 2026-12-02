@@ -6,7 +6,7 @@
 articulaciones:
   Joint_1:
     sintonia: zeta
-    wn: 1.0
+    wn: 8.0
     zeta: 1.0
     eps: 0.25
     beta: 1.0
@@ -25,7 +25,7 @@ articulaciones:
     limitar_posicion: false
   Joint_2:
     sintonia: zeta
-    wn: 1.0
+    wn: 8.0
     zeta: 1.0
     eps: 0.25
     beta: 1.0
@@ -44,7 +44,7 @@ articulaciones:
     limitar_posicion: false
   Joint_3:
     sintonia: zeta
-    wn: 1.0
+    wn: 8.0
     zeta: 1.0
     eps: 0.25
     beta: 1.0
@@ -63,7 +63,7 @@ articulaciones:
     limitar_posicion: false
   Joint_4:
     sintonia: zeta
-    wn: 1.0
+    wn: 8.0
     zeta: 1.0
     eps: 0.25
     beta: 1.0

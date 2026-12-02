@@ -655,6 +655,49 @@ Al habilitar, los integradores se inicializan para que la primera corriente sea 
 - Límite de pendiente del mando (`pendiente_max`).
 - Paro de emergencia (servicio, tópico, interfaz): latched; `paro_accion: sin_corriente` (por defecto) o `congelar`. Ojo: con corriente cero J2/J3 (reductor strain wave) pueden bajar por su peso; J1/J4 (sinfín) normalmente no.
 
+### 13.8 Escalones y señales suaves: sintonía y referencia (2026-12-02)
+
+**Sintonía.** En las 4 articulaciones: ζ = 1, ωn = 8 rad/s, ε = 0.25, es decir polos [8, 8, 32, 32]. Antes, en el real, ωn era 0.5–1.0. Con ζ = 1 los cuatro polos son reales, así que el error no oscila. En `real.yaml` también va `modelo_friccion: "velocidad"`: la fricción se compensa con la velocidad deseada, así que en reposo no empuja y al llegar no se pasa.
+
+**Feedforward completo.** τ = β·M(q)·v + C(q, q*')·q*' + g(q) + fricción. El término de Coriolis y centrífugas (`lazo.feedforward_coriolis`) usa la velocidad deseada, sin ruido de encoder.
+
+**Cómo entra el objetivo.**
+
+| Caso | Generador | Por qué |
+|---|---|---|
+| Objetivo aislado (un escalón), `generar: true` | Polinomio de 9.º grado | El más suave (jerk continuo): no excita la unión elástica |
+| Objetivos en **flujo** (cada ≤ `intervalo_flujo` = 0.25 s), `generar: true` | **TD de Han** con la velocidad de la señal | Sigue la señal casi sin retraso y da q*', q*'' para el feedforward |
+| `generar: false` (cualquier objetivo) | **TD de Han** | Escalón en tiempo mínimo, monótono, sin sobrepaso |
+| `generar: false` + `filtro_escalon: ninguno` | Escalón crudo | Sólo para pruebas: con acción integral **siempre** se pasa |
+
+El cambio entre polinomio y TD es automático y sin saltos: cada uno arranca del estado del otro.
+
+**TD (diferenciador de seguimiento, ADRC).** x1' = x2, x2' = fhan(x1 − q_obj, x2 − q_obj', r, h0), con |x2| ≤ v. La función `fhan` (Han, 2009) es la ley de tiempo mínimo discreta del doble integrador. El tope r es el menor entre `a_max`·p² y la **aceleración que el motor puede dar en la postura**:
+
+```text
+τ_i  = 0.95·I_lím,i·K_i − |g_i(q)| − I_fricc,i·K_i        (corriente que sobra)
+a_j  = min_i τ_i / |M_ij(q)|                              (|M_ij| ≥ 5 % de √(M_ii M_jj))
+```
+
+Así la referencia nunca pide más corriente de la que hay, contando lo que mover el codo le exige al hombro. Sin saturación no hay windup, y sin windup no hay sobreimpulso. Parámetros: `trayectoria.td_h0` (0.02 s), `td_margen_corriente` (0.95), `td_en_flujo`, `intervalo_flujo`.
+
+**Resultados del banco** (`python3 test/banco_respuesta.py`): configuración real; planta con masas ±30 %, K_τ ±20 %, fricción seca, 2 muestras de retardo y encoder de 0.01°; peor caso de 6.
+
+| | J1 | J2 | J3 | J4 |
+|---|---|---|---|---|
+| Escalón 30° (100 %): sobreimpulso | 0.11° | 0.05° | 0.03° | 0.02° |
+| Error de seguimiento máx. | 0.45° | 0.10° | 0.27° | 0.11° |
+| Error final | 0.02° | 0.01° | 0.01° | 0.00° |
+| Senoidal ±20° a 0.25 Hz en vivo: error rms | 0.26° | 0.14° | 0.10° | 0.10° |
+
+Antes (ωn ≈ 1): error de seguimiento de 15–30° y, a los 6 s, todavía faltaban 2–23°.
+
+**Límites honestos.**
+- Si la medición llega a **menos de 100 Hz**, baja ωn a 6. El polo rápido debe cumplir ωn/ε ≤ 0.5·f.
+- Una señal que pida más aceleración que `a_max` (p. ej. J1 ±20° a 0.5 Hz pide 3.4 rad/s² con un tope de 2) no se puede seguir. El TD la recorta y la sigue con retraso.
+- La unión elástica de J2 no la ven los encoders, así que estos errores son en las articulaciones. Si J2 vibra en el real, baja su ωn a 5–6 o usa el conformador (sección 16).
+- En posturas donde sostener el peso ya casi agota la corriente (brazo estirado y horizontal: ~5.6 A de 6.85 A en J2), el TD se mueve lento a propósito.
+
 ## 14. Robot real (Jetson)
 
 1. Copiar el workspace (o `git pull`) y compilar (sección 6).

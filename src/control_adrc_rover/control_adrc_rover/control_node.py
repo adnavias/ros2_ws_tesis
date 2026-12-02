@@ -1256,7 +1256,11 @@ class NodoControl(NodoBase):
             if ok:
                 with self.lock:
                     ctrl.aplicar_trayectoria(tr)
-        (self.get_logger().info if ok else self.get_logger().warning)(msg)
+        if ok and ctrl.en_flujo:
+            # señal en vivo (decenas de objetivos por segundo): poco log
+            self.get_logger().info(msg, throttle_duration_sec=2.0)
+        else:
+            (self.get_logger().info if ok else self.get_logger().warning)(msg)
         return ok, msg
 
     def _cb_objetivo_deg(self, msg: Float64MultiArray) -> None:

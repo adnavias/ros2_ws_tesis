@@ -168,6 +168,20 @@ class ModeloBrazo:
         g = pin.computeGeneralizedGravity(self.reducido, data, qp)
         return m[self._sel].copy(), np.asarray(g)[self._idx_v].copy()
 
+    def coriolis(self, q: np.ndarray, qd: np.ndarray, data=None
+                 ) -> np.ndarray:
+        """C(q, q') q' (Coriolis y centrífugas) en el orden de `nombres`."""
+        if self.n == 0:
+            return np.zeros(0)
+        pin = self._pin
+        data = self.data if data is None else data
+        qp = self._config(np.asarray(q, dtype=float))
+        v = np.zeros(self.reducido.nv)
+        v[self._idx_v] = np.asarray(qd, dtype=float)
+        nle = pin.nonLinearEffects(self.reducido, data, qp, v)
+        g = pin.computeGeneralizedGravity(self.reducido, data, qp)
+        return np.asarray(nle - g)[self._idx_v].copy()
+
 
 def calibrar(m: np.ndarray, g: np.ndarray, alfa: np.ndarray,
              armadura: np.ndarray, alfa_g: np.ndarray

@@ -58,7 +58,7 @@ from .seguridad import (EstimadorVelocidad, LimitadorPendiente,
                         SanidadEncoder, aceleracion_pared, validar_objetivo)
 from .shaper import ReferenciaConformada, duracion_minima_modo
 from .supervisor import Supervisor, analizar, estimar_kappa_lote
-from .trayectoria import TrayectoriaNonica
+from .trayectoria import ObjetivoTD, TrayectoriaNonica, TrayectoriaTD
 
 ESTADOS_CONTROL = ('esperando_medicion', 'deshabilitado', 'habilitado',
                    'paro', 'falla')
@@ -210,9 +210,23 @@ class Controlador:
         self.modo_tray = str(tr.get('modo', 'velocidad'))
         self.duracion_defecto = float(tr.get('duracion_defecto', 2.0))
         self.duracion_max = float(tr.get('duracion_max', 60.0))
-        self.traj = TrayectoriaNonica(self.v_fisica, self.a_fisica,
+        self.td_modo = (not self.generar_trayectoria and str(
+            tr.get('filtro_escalon', 'td')) == 'td')
+        self.td_en_flujo = (self.generar_trayectoria
+                            and bool(tr.get('td_en_flujo', True)))
+        self.intervalo_flujo = float(tr.get('intervalo_flujo', 0.25))
+        self._t_ult_obj: Optional[float] = None
+        self.en_flujo = False
+        self.td_h0 = float(tr.get('td_h0', 0.02))
+        if self.td_modo:
+            self.traj = TrayectoriaTD(self.v_fisica, self.a_fisica,
                                       float(tr['duracion_minima']),
-                                      self.j_lim)
+                                      self.j_lim,
+                                      h0=float(tr.get('td_h0', 0.02)))
+        else:
+            self.traj = TrayectoriaNonica(self.v_fisica, self.a_fisica,
+                                          float(tr['duracion_minima']),
+                                          self.j_lim)
         sh = cfg.shaper
         self.shaper = ReferenciaConformada(sh['tipo'], sh['frecuencia_hz'],
                                            sh['amortiguamiento'],
@@ -257,6 +271,7 @@ class Controlador:
         # paro o una falla las vuelven a apagar.
         self.arrancar_apagadas = bool(cfg.lazo.get('arrancar_apagadas',
                                                    False))
+        self.ff_coriolis = bool(cfg.lazo.get('feedforward_coriolis', True))
         self.energizada = np.full(self.n, not self.arrancar_apagadas)
         self.watchdog = 'ok'
         self.q = np.array([a.posicion_bloqueo for a in self.movibles])
@@ -450,6 +465,18 @@ class Controlador:
         q0, v0, a0, j0, s0 = self.traj.estado_en(t)
         if not self.traj.active:
             return True, 'El movimiento ya había terminado'
+        if isinstance(self.traj, TrayectoriaTD):
+            # TD: el objetivo pasa al punto de frenado de tiempo mínimo
+            r = np.where(np.isfinite(self.traj.r), self.traj.r, self.a_lim)
+            qf = q0 + v0 * np.abs(v0) / (2.0 * r)
+            qf = np.clip(qf, self.lo + self.margen, self.hi - self.margen)
+            self.traj.fijar(q0)
+            self.traj.desde(t, q0, v0, a0)
+            self.traj.objetivo(t, qf, np.full(self.n, np.inf), r)
+            self.objetivo = qf.copy()
+            self._evento('Detenido (TD): frena y se queda en '
+                         f'{np.round(np.degrees(self.a_usuario(qf)), 2).tolist()}°')
+            return True, 'Detenido'
         a_fren = np.where(self.a_fisica > 0.0, self.a_fisica, 1.0)
         T = float(max(0.3, np.max(2.19 * np.abs(v0) / a_fren)))
         qf = q0 + 0.5 * v0 * T
@@ -461,6 +488,43 @@ class Controlador:
         self._evento(f'Detenido: frena en {T:.2f} s y se queda en '
                      f'{np.round(np.degrees(self.a_usuario(qf)), 2).tolist()}°')
         return True, f'Detenido (frena en {T:.2f} s)'
+
+    def _aceleracion_disponible(self) -> np.ndarray:
+        """Aceleración que cada articulación con modelo puede dar en la
+        postura actual sin saturar la corriente (para el TD):
+
+            τ_i = margen·I_lím·K - f_g·|g(q)| - I_fricc·K   (lo que sobra)
+            a_disp_j = min_i τ_i / (f_M·|M_ij(q)|)
+
+        con las cotas altas del modelo (f_M, f_g) y margen =
+        margen_corriente_trayectoria. Deja sitio al lazo de realimentación.
+        """
+        r = np.full(self.n, np.inf)
+        sel = self.g_mod
+        if not sel.size:
+            return r
+        kg = self.k_gpi
+        m_cal, g_cal = self._modelo_cal(self.q, self.data_ctrl)
+        tr = self.cfg.trayectoria
+        f_m = float(tr.get('td_factor_inercia', 1.0))
+        f_g = float(tr.get('td_factor_gravedad', 1.0))
+        margen = float(tr.get('td_margen_corriente', 0.95))
+        k = self.k_tau[sel]
+        lim = np.minimum(self.limite[sel], -self.limite_inf[sel]) * \
+            self.factor_limite
+        tau_disp = np.maximum(
+            margen * lim * k - f_g * np.abs(g_cal) - self.fc[sel] * k, 0.0)
+        # acelerar j pide |M_ij|·a_j en TODAS las articulaciones i (p. ej.
+        # mover el codo carga al hombro): el tope es el más estricto
+        # (acoplamientos menores al 5 % de sqrt(M_ii·M_jj) se ignoran)
+        d = np.sqrt(np.maximum(np.diag(m_cal), 1e-9))
+        cuenta = np.abs(m_cal) >= 0.05 * np.outer(d, d)
+        np.fill_diagonal(cuenta, True)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            cociente = tau_disp[:, None] / (f_m * np.abs(m_cal))
+        a = np.min(np.where(cuenta, cociente, np.inf), axis=0)
+        r[kg[sel]] = np.maximum(a, 0.05)        # nunca cero: que avance
+        return r
 
     def _modelo_cal(self, q: np.ndarray, data):
         """(M_cal, g_cal) en las articulaciones con modelo."""
@@ -717,6 +781,47 @@ class Controlador:
         por_tiempo = dada(duracion) or (not dada(pct)
                                         and self.modo_tray == 'tiempo')
         destino = np.round(np.degrees(self.a_usuario(objetivo)), 2).tolist()
+        en_flujo = (self._t_ult_obj is not None
+                    and 0.0 < t - self._t_ult_obj <= self.intervalo_flujo
+                    and not dada(duracion))
+        self.en_flujo = en_flujo
+        t_obj_prev = self._t_ult_obj
+        if t != self._t_ult_obj:
+            self._t_ult_obj = t
+        if self.td_modo or (self.td_en_flujo and en_flujo):
+            # Diferenciador de seguimiento: sigue el escalón (o la señal)
+            # en tiempo mínimo con los topes de velocidad y aceleración.
+            td_nuevo = None
+            if isinstance(self.traj, TrayectoriaTD):
+                x_ini = self.traj.x1
+            else:
+                # cambio polinomio -> TD desde el estado de la referencia
+                q0, v0, a0, _, _ = self._estado_referencia(t)
+                td_nuevo = TrayectoriaTD(self.v_fisica, self.a_fisica,
+                                         self.traj.t_min, h0=self.td_h0)
+                td_nuevo.intervalo_flujo = self.intervalo_flujo
+                td_nuevo.desde(t, q0, v0, a0)
+                if t_obj_prev is not None:
+                    td_nuevo._q_prev = self.objetivo.copy()
+                    td_nuevo._t_prev = t_obj_prev
+                x_ini = q0
+            pct = self.pct_defecto if not dada(pct) else float(pct)
+            p = float(np.clip(pct, self.pct_min, self.pct_max)) / 100.0
+            if dada(duracion):
+                p = 1.0
+            v_cap, a_cap, _ = self._topes(objetivo - x_ini, p, False)
+            v_cap = np.where(self._vel_activa(), v_cap, np.inf)
+            # el TD siempre necesita tope de aceleración (si no, es escalón)
+            a_cap = np.where(np.isfinite(a_cap), a_cap, self.a_lim * p * p)
+            est = TrayectoriaTD(v_cap, a_cap, 0.0, h0=self.td_h0)
+            est.fijar(x_ini)
+            T = est.objetivo(t, objetivo, v_cap, a_cap)
+            texto = (f'Objetivo {destino}° por TD a {p * 100:.0f} % '
+                     f'(~{T:.2f} s)')
+            if avisos:
+                texto += ' | ' + '; '.join(avisos)
+            return True, texto, ObjetivoTD(t, objetivo, v_cap, a_cap, T,
+                                           td_nuevo)
         if not self.generar_trayectoria:
             # Sin generador: escalón en la referencia (para pruebas).
             nueva = TrayectoriaNonica(self.traj.v_max, self.traj.a_max,
@@ -844,6 +949,14 @@ class Controlador:
 
     def aplicar_trayectoria(self, tr: TrayectoriaNonica) -> None:
         """Sustituye la trayectoria en curso (rápido; llamar con lock)."""
+        if isinstance(tr, ObjetivoTD):
+            # el TD sigue desde su estado actual hacia el nuevo objetivo
+            if tr.td_nuevo is not None or not isinstance(self.traj,
+                                                         TrayectoriaTD):
+                self.traj = tr.td_nuevo
+            self.traj.objetivo(tr.t0, tr.q_final, tr.v_cap, tr.a_cap)
+            self.traj.duration = tr.duration
+            tr = self.traj
         cambio = np.abs(tr.q_final - self.objetivo) > 1e-9
         self.traj = tr
         self.objetivo = tr.q_final.copy()
@@ -887,6 +1000,9 @@ class Controlador:
         qd_est = self.vel.actualizar(self.q, dt)
 
         # referencia
+        if isinstance(self.traj, TrayectoriaTD) and self.traj.active and \
+                self.modelo is not None:
+            self.traj.r_disp = self._aceleracion_disponible()
         if self.traj.active:
             q_c, qd_c, qdd_c, _, _ = self.traj.estado_en(t)
         else:
@@ -984,6 +1100,12 @@ class Controlador:
                     if not congelar:      # v cambió con el traspaso
                         v[sel] = v[sel] + traspaso[sel]
             tau[sel] = m_ctrl @ v[sel] + self.r_grav * g_cal
+            if self.ff_coriolis:
+                # C(q, q*') q*' con la velocidad deseada (sin ruido), escalado
+                # con la calibración de inercia
+                q_mod = q[kg[sel]]
+                tau[sel] += self.alfa[sel] * self.modelo.coriolis(
+                    q_mod, self.qd_d[kg[sel]], self.data_ctrl)
             m_diag = m_diag.copy()
             m_diag[sel] = np.diag(m_ctrl)
         sin = self.g_sin

@@ -10,7 +10,7 @@ articulaciones:
   Joint_1:
     encoder: incremental
     sintonia: zeta
-    wn: 0.85
+    wn: 8.0            # antes 0.85 (2026-12-02: ver plataformas/real.yaml)
     zeta: 1.0
     eps: 0.25
     beta: 0.9745
