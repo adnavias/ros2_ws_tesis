@@ -73,9 +73,10 @@ def test_identificacion_recupera_parametros():
 
 
 def test_beta_cubre_incertidumbre():
+    # 2026-12-02: beta = 1 salvo incertidumbre enorme (nunca < 0.85)
     assert elegir_beta(1.0, 0.0) == pytest.approx(1.0)
-    assert elegir_beta(1.0, 0.1) == pytest.approx(1 / 1.2)
-    assert elegir_beta(1.0, 2.0) == pytest.approx(0.6)
+    assert elegir_beta(1.0, 0.1) == pytest.approx(1.0)
+    assert elegir_beta(1.0, 2.0) == pytest.approx(0.85)
 
 
 def test_kappa_por_movimiento():

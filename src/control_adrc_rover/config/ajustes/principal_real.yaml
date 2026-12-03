@@ -13,7 +13,7 @@ articulaciones:
     wn: 8.0            # antes 0.85 (2026-12-02: ver plataformas/real.yaml)
     zeta: 1.0
     eps: 0.25
-    beta: 0.9745
+    beta: 1.0          # antes 0.9745 (2026-12-02: beta = 1, ver README 13.8)
     alfa: 0.5925
     armadura: 0.4605
     alfa_gravedad: 1.0

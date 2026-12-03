@@ -183,3 +183,32 @@ def test_coriolis_feedforward(cargar):
     # cuadrático en la velocidad
     c2 = ctrl.modelo.coriolis(q, np.array([0.0, 2.0, 2.0, 0.0]))
     assert np.allclose(c2, 4.0 * c1, rtol=1e-6, atol=1e-9)
+
+
+# --------------------------------------------------------------------------
+# Ganancias que se ajustan a la frecuencia y beta
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('f,wn_max', [(200.0, 8.0), (100.0, 8.0), (50.0, 5.7)])
+def test_ganancias_se_ajustan_a_la_frecuencia(cargar, f, wn_max):
+    cfg = cargar('real', extra={'lazo': {'frecuencia_control': f}})
+    for a in cfg.articulaciones:
+        if a.usa_gpi:
+            rapido = float(np.max(np.abs(a.sintonia.raices())))
+            assert rapido / f <= 0.45 + 1e-9
+            assert a.sintonia.wn_efectivo() <= wn_max + 0.05
+            assert a.sintonia.polos_reales()          # misma forma (ζ = 1)
+    assert bool(cfg.notas) == (f < 100.0)
+
+
+def test_sin_ajuste_automatico_se_rechaza(cargar):
+    from control_adrc_rover.nucleo import config as C
+    with pytest.raises(C.ErrorConfig):
+        cargar('real', extra={'lazo': {'frecuencia_control': 30.0,
+                                       'ajustar_ganancias_a_frecuencia': False}})
+
+
+def test_beta_tras_calibrar_es_uno():
+    from control_adrc_rover.nucleo.identificacion import elegir_beta
+    assert elegir_beta(1.0, 0.05) == 1.0
+    assert elegir_beta(0.6, 0.1) == 1.0
+    assert 0.85 <= elegir_beta(1.0, 0.5) < 1.0

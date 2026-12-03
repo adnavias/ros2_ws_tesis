@@ -67,13 +67,19 @@ def test_limite_por_encima_de_corriente_continua(cargar):
 
 
 def test_polo_demasiado_rapido(cargar):
-    # |λ|·dt = 0.75: se permite (sólo es una recomendación)
-    cargar('sim', extra={'por_defecto': {'polos': [10.0, 10.0, 150.0,
-                                                   150.0]}})
-    # |λ|·dt = 2: inestable incluso con el modelo perfecto -> se rechaza
+    # |λ|·dt = 0.75 y 2: por defecto se escalan para que quepan
+    for lam in (150.0, 400.0):
+        cfg = cargar('sim', extra={'por_defecto': {'polos': [10.0, 10.0, lam,
+                                                             lam]}})
+        a = cfg.articulacion('Joint_1')
+        assert max(a.sintonia.polos) * 0.005 == pytest.approx(0.45)
+        assert cfg.notas
+    # sin el ajuste automático: |λ|·dt = 2 es inestable -> se rechaza
     with pytest.raises(C.ErrorConfig, match='inestable'):
         cargar('sim', extra={'por_defecto': {'polos': [10.0, 10.0, 400.0,
-                                                       400.0]}})
+                                                       400.0]},
+                             'lazo': {'ajustar_ganancias_a_frecuencia':
+                                      False}})
 
 
 def test_polos_desde_wn():

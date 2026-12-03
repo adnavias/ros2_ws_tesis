@@ -692,8 +692,14 @@ Así la referencia nunca pide más corriente de la que hay, contando lo que move
 
 Antes (ωn ≈ 1): error de seguimiento de 15–30° y, a los 6 s, todavía faltaban 2–23°.
 
+**β = 1 (2026-12-02).** Antes el autotuning bajaba β (hasta 0.6) para "cubrir la incertidumbre" de la inercia. En el banco, con masas ±30 % y ±50 %, y en casos extremos de 0.4× y 2.5×, β = 1 siempre fue lo mejor: los integradores del GPI ya absorben el error de inercia, y bajar β sólo empeora el seguimiento (β = 0.75: hasta 70 % más error). Ahora β = 1 en todos los archivos y el autotuning lo deja en 1. Sólo lo baja, nunca de 0.85, si la incertidumbre identificada pasa del 25 %.
+
+**Ganancias que se ajustan solas a la frecuencia.** Con `lazo.ajustar_ganancias_a_frecuencia: true` (por defecto), si el polo más rápido no cabe en el lazo (|λ|·dt > `limite_polo_dt` = 0.45), todos los polos se escalan con la misma forma, en lugar de rechazar la configuración, y se avisa en el log. Basta con poner `frecuencia_control` igual a la de la medición: a 200 y 100 Hz queda ωn = 8; a 50 Hz, ωn ≈ 5.6 (banco a 50 Hz: sobreimpulso ≤ 0.28°, error final ≤ 0.18°).
+
+**¿Por qué no una librería (ros2_control)?** Su `joint_trajectory_controller` sobre esfuerzo es un PID por articulación sin modelo: no compensa la gravedad (J2 necesita ~5 A sólo para sostenerse) ni el acoplamiento. Este control ya es par calculado con Pinocchio, más observador de perturbación, más referencia con forma, que es lo que haría una implementación "de libro".
+
 **Límites honestos.**
-- Si la medición llega a **menos de 100 Hz**, baja ωn a 6. El polo rápido debe cumplir ωn/ε ≤ 0.5·f.
+- Pon `frecuencia_control` igual a la frecuencia real de la medición; las ganancias se ajustan solas.
 - Una señal que pida más aceleración que `a_max` (p. ej. J1 ±20° a 0.5 Hz pide 3.4 rad/s² con un tope de 2) no se puede seguir. El TD la recorta y la sigue con retraso.
 - La unión elástica de J2 no la ven los encoders, así que estos errores son en las articulaciones. Si J2 vibra en el real, baja su ωn a 5–6 o usa el conformador (sección 16).
 - En posturas donde sostener el peso ya casi agota la corriente (brazo estirado y horizontal: ~5.6 A de 6.85 A en J2), el TD se mueve lento a propósito.

@@ -139,14 +139,20 @@ def identificar(m: Muestras,
 
 def elegir_beta(alfa: float, sigma_alfa: float, k_objetivo: float = 1.0,
                 beta_min: float = 0.6) -> float:
-    """beta para que kappa ≲ k_objetivo aun con la incertidumbre de alfa.
+    """beta tras calibrar: 1.0 (el modelo calibrado completo).
 
-    Tras calibrar, kappa nominal es 1. Con alfa incierto (±2σ) el peor
-    kappa es (alfa + 2σ)/alfa; beta lo devuelve a k_objetivo. No se baja de
-    beta_min porque un kappa bajo también degrada el amortiguamiento.
+    Antes se bajaba beta para cubrir la incertidumbre de alfa (±2σ). El
+    banco de pruebas (2026-12-02; masas ±30 % y ±50 %, y casos de 0.4× y
+    2.5×) mostró que con el GPI, cuyos integradores ya absorben el error
+    de inercia, bajar beta sólo empeora el seguimiento (beta 0.75: error
+    hasta 70 % mayor) sin ganar estabilidad. Sólo si la incertidumbre es
+    enorme (σ > 25 % de alfa) se baja un poco, nunca de 0.85.
     """
-    peor = (alfa + 2.0 * abs(sigma_alfa)) / alfa
-    return float(np.clip(k_objetivo / peor, beta_min, 1.0))
+    rel = abs(sigma_alfa) / max(abs(alfa), 1e-9)
+    if rel <= 0.25:
+        return 1.0
+    return float(np.clip(k_objetivo / (1.0 + rel), max(beta_min, 0.85),
+                         1.0))
 
 
 def kappa_en_rejilla(m_control, m_real, posturas) -> np.ndarray:

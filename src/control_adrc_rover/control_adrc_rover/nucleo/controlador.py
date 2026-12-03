@@ -108,6 +108,8 @@ class Controlador:
         self.modelo = modelo if (modelo is not None and modelo.n > 0) else None
         self.log = log
         self.aviso = aviso or log
+        for nota in getattr(cfg, 'notas', []):
+            self.aviso(nota)
         lazo = cfg.lazo
         self.dt_nominal = 1.0 / float(lazo['frecuencia_control'])
 

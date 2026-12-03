@@ -225,6 +225,9 @@ class ConfigBrazo:
     limites: Dict[str, Any]
     archivos: List[str] = field(default_factory=list)
     crudo: Dict[str, Any] = field(default_factory=dict)
+    # cambios automáticos hechos al cargar (p. ej. ganancias escaladas a la
+    # frecuencia del lazo); el control los escribe en el log
+    notas: List[str] = field(default_factory=list)
 
     # --- vistas útiles ---
     @property
@@ -350,6 +353,11 @@ DEFAULTS_SECCIONES: Dict[str, Dict[str, Any]] = {
         # (corriente cero) y se encienden una por una; un paro o una
         # falla las vuelve a apagar.
         'arrancar_apagadas': False,
+        # Si el polo más rápido no cabe en la frecuencia del lazo
+        # (|λ|·dt > limite_polo_dt), escala las ganancias en vez de
+        # rechazar la configuración (p. ej. ωn 8 -> 5.6 a 50 Hz).
+        'ajustar_ganancias_a_frecuencia': True,
+        'limite_polo_dt': 0.45,
         # C(q, q*') q*' en el feedforward (movimientos rápidos)
         'feedforward_coriolis': True,
     },
@@ -742,7 +750,21 @@ def validar(cfg: ConfigBrazo) -> None:
     if f <= 0.0:
         raise ErrorConfig('lazo.frecuencia_control debe ser > 0')
     dt = 1.0 / f
+    lim_dt = float(cfg.lazo.get('limite_polo_dt', 0.45))
     for a in cfg.articulaciones:
+        if a.usa_gpi and cfg.lazo.get('ajustar_ganancias_a_frecuencia', True):
+            # Las ganancias se ajustan solas a la frecuencia del lazo: si el
+            # polo más rápido no cabe (|λ|·dt > limite_polo_dt), se escalan
+            # todos los polos (misma forma: mismo ζ y ε) en vez de rechazar.
+            rapido = max(abs(complex(x)) for x in a.sintonia.raices())
+            if rapido * dt > lim_dt:
+                factor = lim_dt / (rapido * dt)
+                antes = a.sintonia.wn_efectivo()
+                a.sintonia = a.sintonia.escalada(factor)
+                cfg.notas.append(
+                    f'{a.nombre}: a {f:.0f} Hz el polo rápido '
+                    f'({rapido:.0f} rad/s) no cabe; ωn {antes:.2f} -> '
+                    f'{a.sintonia.wn_efectivo():.2f} rad/s (misma forma)')
         if a.usa_gpi:
             try:
                 a.sintonia.validar(dt)
